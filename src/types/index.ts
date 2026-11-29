@@ -86,6 +86,14 @@ export interface AppSettings {
     notifications: boolean;
     /** Switch profile automatically when a linked app is in the foreground. */
     autoSwitchProfiles?: boolean;
+    /** Read the recent Windows notifications for the Stats view (opt-in). */
+    windowsNotifications?: boolean;
+    /** Borderless stats strip window on a monitor. */
+    stripWindow?: boolean;
+    /** Which monitor the strip sits on (zero-based, as list_monitors orders them). */
+    stripMonitor?: number;
+    /** Strip width in pixels. */
+    stripWidth?: number;
   };
   keyboard: {
     ahkExecutablePath: string;

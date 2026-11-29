@@ -1,7 +1,15 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
-import { getStartWithWindows, openLogsFolder, setStartWithWindows } from "../lib/backend";
+import {
+  getStartWithWindows,
+  hideStatsStrip,
+  listMonitors,
+  openLogsFolder,
+  setStartWithWindows,
+  showStatsStrip,
+  type MonitorInfo,
+} from "../lib/backend";
 import { useAppStore } from "../store";
 import { BackupContent } from "./BackupContent";
 import { DeviceManagerContent } from "./DeviceManagerContent";
@@ -563,6 +571,43 @@ function AppSection({ version }: { version: string }) {
     (s) => s.config.settings.general.autoSwitchProfiles !== false,
   );
   const setAutoSwitchProfiles = useAppStore((s) => s.setAutoSwitchProfiles);
+  const windowsNotifications = useAppStore(
+    (s) => s.config.settings.general.windowsNotifications === true,
+  );
+  const setWindowsNotifications = useAppStore((s) => s.setWindowsNotifications);
+  const stripWindow = useAppStore(
+    (s) => s.config.settings.general.stripWindow === true,
+  );
+  const stripMonitor = useAppStore(
+    (s) => s.config.settings.general.stripMonitor ?? 0,
+  );
+  const stripWidth = useAppStore(
+    (s) => s.config.settings.general.stripWidth ?? 352,
+  );
+  const setStripWindow = useAppStore((s) => s.setStripWindow);
+  const setStripMonitor = useAppStore((s) => s.setStripMonitor);
+  const setStripWidth = useAppStore((s) => s.setStripWidth);
+  const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
+  const [stripError, setStripError] = useState("");
+
+  useEffect(() => {
+    listMonitors()
+      .then(setMonitors)
+      .catch(() => {});
+  }, []);
+
+  const applyStrip = async (enabled: boolean, monitor: number, width: number = stripWidth) => {
+    setStripError("");
+    try {
+      if (enabled) await showStatsStrip(monitor, width);
+      else await hideStatsStrip();
+      setStripWindow(enabled);
+      setStripMonitor(monitor);
+      setStripWidth(width);
+    } catch (error) {
+      setStripError(String(error));
+    }
+  };
   const [startsWithWindows, setStartsWithWindows] = useState<boolean | null>(null);
   const [startupBusy, setStartupBusy] = useState(false);
   const [startupMessage, setStartupMessage] = useState("");
@@ -669,6 +714,120 @@ function AppSection({ version }: { version: string }) {
           </span>
         </div>
         {startupMessage && <p className="settings-hint">{startupMessage}</p>}
+      </SectionCard>
+
+      <SectionCard title="Notifications">
+        <div className="settings-row">
+          <div>
+            <div className="settings-row-title">Show Windows notifications</div>
+            <div className="settings-hint">
+              Reads the notifications Windows already keeps in its notification
+              centre and shows them in the Stats view. Read-only and off by
+              default; nothing here touches the macro engine.
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setWindowsNotifications(!windowsNotifications)}
+            className={`ui-btn ${windowsNotifications ? "ui-btn-ghost" : "ui-btn-primary"}`}
+            title={
+              windowsNotifications
+                ? "Stop reading Windows notifications"
+                : "Read Windows notifications in the Stats view"
+            }
+          >
+            <Icon name="settings" size={14} />
+            {windowsNotifications ? "Turn off" : "Turn on"}
+          </button>
+        </div>
+      </SectionCard>
+
+      <SectionCard title="Monitor strip">
+        <div className="settings-row">
+          <div>
+            <div className="settings-row-title">Show the stats strip on a monitor</div>
+            <div className="settings-hint">
+              A borderless window pinned to the right edge of the chosen
+              monitor — on top, out of the taskbar. It opens with the app when
+              it is on, and shows the same cards as the Stats tab.
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => void applyStrip(!stripWindow, stripMonitor, stripWidth)}
+            className={`ui-btn ${stripWindow ? "ui-btn-ghost" : "ui-btn-primary"}`}
+            title={
+              stripWindow
+                ? "Close the monitor strip"
+                : "Open the monitor strip"
+            }
+          >
+            <Icon name="layers" size={14} />
+            {stripWindow ? "Turn off" : "Turn on"}
+          </button>
+        </div>
+        {monitors.length > 1 && (
+          <div className="settings-row">
+            <div>
+              <div className="settings-row-title">Monitor</div>
+              <div className="settings-hint">
+                The strip sits on the right edge of this screen.
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 justify-end">
+              {monitors.map((monitor) => (
+                <button
+                  key={monitor.index}
+                  type="button"
+                  onClick={() => void applyStrip(stripWindow, monitor.index, stripWidth)}
+                  className={`ui-btn ${monitor.index === stripMonitor ? "ui-btn-primary" : "ui-btn-ghost"}`}
+                  style={{ padding: "5px 10px", fontSize: 11 }}
+                  title={`${monitor.width}×${monitor.height}${monitor.primary ? " · primary" : ""}`}
+                >
+                  {monitor.name || `Monitor ${monitor.index + 1}`}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+        <div className="settings-row">
+          <div>
+            <div className="settings-row-title">Strip width</div>
+            <div className="settings-hint">Width of the monitor strip in pixels.</div>
+          </div>
+          <div className="flex items-center gap-2">
+            <input
+              type="range"
+              min={140}
+              max={520}
+              step={4}
+              value={stripWidth}
+              onChange={(e) => {
+                const w = Number(e.target.value);
+                setStripWidth(w);
+                if (stripWindow) void showStatsStrip(stripMonitor, w);
+              }}
+            />
+            <span style={{ fontSize: 12, minWidth: 48, textAlign: "right" }}>{stripWidth}px</span>
+          </div>
+        </div>
+        <div className="settings-row">
+          <span>Status</span>
+          <span className="flex items-center gap-2">
+            <span
+              className="status-dot"
+              style={{
+                background: stripWindow
+                  ? "var(--color-success)"
+                  : "var(--color-text-muted)",
+              }}
+            />
+            {stripWindow
+              ? `On monitor ${stripMonitor + 1}`
+              : "Not on screen"}
+          </span>
+        </div>
+        {stripError && <p className="settings-error text-[10px]">{stripError}</p>}
       </SectionCard>
 
       <SectionCard title="Profiles">

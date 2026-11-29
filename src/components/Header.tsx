@@ -1,6 +1,7 @@
 import { useAppStore } from "../store";
 import type { MacroEngineStatus } from "../lib/backend";
 import { Icon } from "./Icon";
+import { MicChip } from "./MicChip";
 import { UpdateButton } from "./UpdateButton";
 
 interface Props {
@@ -51,6 +52,8 @@ export function Header({ engineStatus, onOpenSettings }: Props) {
             {isGamingMode ? "Gaming" : "Normal"}
           </span>
         </div>
+
+        <MicChip />
 
         <UpdateButton />
 

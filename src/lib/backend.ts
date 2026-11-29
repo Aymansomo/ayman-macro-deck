@@ -230,6 +230,140 @@ export function getApplicationInfo(path: string) {
   return invoke<ApplicationInfo>("get_application_info", { path });
 }
 
+export interface MicState {
+  /** A program is recording right now (Windows consent store). */
+  inUse: boolean;
+  /** The default capture device's mute switch (WASAPI). */
+  muted: boolean;
+  /** Which program the newest recording session belongs to. */
+  app: string | null;
+}
+
+export function getMicState() {
+  return invoke<MicState>("get_mic_state");
+}
+
+/** Writes the capture device's mute switch and returns the new state. */
+export function setMicMuted(muted: boolean) {
+  return invoke<MicState>("set_mic_muted", { muted });
+}
+
+export function listenMicState(handler: (state: MicState) => void) {
+  return listen<MicState>("mic-state", ({ payload }) => handler(payload));
+}
+
+export interface StatsDisk {
+  name: string;
+  usedGb: number | null;
+  totalGb: number | null;
+}
+
+export interface StatsMedia {
+  app: string | null;
+  title: string;
+  artist: string;
+  playing: boolean;
+  posMs: number;
+  durMs: number;
+  artId: number | null;
+}
+
+export interface StatsState {
+  online: boolean;
+  error: string | null;
+  cpuName: string | null;
+  cpuPct: number | null;
+  cpuTemp: number | null;
+  gpuName: string | null;
+  gpuPct: number | null;
+  gpuTemp: number | null;
+  vramUsedGb: number | null;
+  vramTotalGb: number | null;
+  gpuFanRpm: number | null;
+  ramUsedGb: number | null;
+  ramTotalGb: number | null;
+  netDownBps: number | null;
+  netUpBps: number | null;
+  uptimeSec: number | null;
+  disks: StatsDisk[];
+  media: StatsMedia | null;
+  updatedAt: number;
+}
+
+export interface NotificationItem {
+  app: string;
+  title: string;
+  body: string;
+  time: number;
+}
+
+export interface NotificationsState {
+  enabled: boolean;
+  ok: boolean;
+  degraded: boolean;
+  error: string | null;
+  items: NotificationItem[];
+}
+
+export interface DownloadItem {
+  store: string;
+  id: string;
+  name: string;
+  progress: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  speedBps: number;
+  etaSec?: number | null;
+}
+
+export interface DownloadsState {
+  items: DownloadItem[];
+}
+
+export function getStatsState() {
+  return invoke<StatsState>("stats_get_state");
+}
+
+export function listenStatsState(handler: (state: StatsState) => void) {
+  return listen<StatsState>("stats-state", ({ payload }) => handler(payload));
+}
+
+/** Album art as a `data:` URL, fetched by the backend and cached there. */
+export function getStatsArt(artId: number) {
+  return invoke<string>("stats_get_art", { artId });
+}
+
+export function getNotifications() {
+  return invoke<NotificationsState>("notifications_get");
+}
+
+/** Opens the borderless stats strip on a monitor (0 = first). */
+export function showStatsStrip(monitor: number, width?: number) {
+  return invoke<boolean>("strip_show", { monitor, width });
+}
+
+export function hideStatsStrip() {
+  return invoke<boolean>("strip_hide");
+}
+
+export function isStatsStripOpen() {
+  return invoke<boolean>("strip_is_open");
+}
+
+export function listenNotifications(handler: (state: NotificationsState) => void) {
+  return listen<NotificationsState>("notifications-state", ({ payload }) =>
+    handler(payload),
+  );
+}
+
+export function getDownloads() {
+  return invoke<DownloadsState>("downloads_get");
+}
+
+export function listenDownloads(handler: (state: DownloadsState) => void) {
+  return listen<DownloadsState>("downloads-state", ({ payload }) => handler(payload));
+}
+
 export function listenDeviceEvent(
   event:
     | "keyboard-device-added"

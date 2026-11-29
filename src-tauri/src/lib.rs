@@ -17,12 +17,17 @@ mod focus;
 mod keyid;
 mod keyboard;
 mod logging;
+mod mic;
 mod models;
+mod downloads;
+mod notifications;
 mod profiles;
 mod server;
 mod shortcut;
 mod single_instance;
 mod state;
+mod stats;
+mod strip;
 mod tray;
 
 use std::fs;
@@ -1258,6 +1263,79 @@ async fn download_image(
 }
 
 // --------------------------------------------------------------------------
+// microphone
+// --------------------------------------------------------------------------
+
+#[tauri::command]
+fn get_mic_state(monitor: tauri::State<'_, Arc<mic::MicMonitor>>) -> mic::MicState {
+    monitor.state()
+}
+
+#[tauri::command]
+fn set_mic_muted(
+    monitor: tauri::State<'_, Arc<mic::MicMonitor>>,
+    muted: bool,
+) -> Result<mic::MicState, String> {
+    monitor.set_muted(muted)?;
+    Ok(monitor.state())
+}
+
+// --------------------------------------------------------------------------
+// stats / notifications
+// --------------------------------------------------------------------------
+
+#[tauri::command]
+fn stats_get_state(monitor: tauri::State<'_, Arc<stats::StatsMonitor>>) -> stats::StatsState {
+    monitor.state()
+}
+
+#[tauri::command(async)]
+fn stats_get_art(art_id: u64) -> Result<String, String> {
+    stats::art_data_url(art_id)
+}
+
+// A window must not be built on the UI thread while the event loop runs, so
+// both of these are async commands: Tauri runs them on its worker pool.
+#[tauri::command(async)]
+fn strip_show(app: tauri::AppHandle, monitor: Option<u32>, width: Option<u32>) -> Result<bool, String> {
+    let monitor = monitor.unwrap_or(0);
+    let width = width.unwrap_or(strip::DEFAULT_WIDTH as u32);
+    logging::info(format!("stats strip requested on monitor {} width {}", monitor, width));
+    match strip::show(&app, monitor, width) {
+        Ok(()) => Ok(true),
+        Err(error) => {
+            logging::error(format!("stats strip failed: {}", error));
+            Err(error)
+        }
+    }
+}
+
+#[tauri::command(async)]
+fn strip_hide(app: tauri::AppHandle) -> bool {
+    strip::hide(&app);
+    false
+}
+
+#[tauri::command]
+fn strip_is_open(app: tauri::AppHandle) -> bool {
+    strip::is_open(&app)
+}
+
+#[tauri::command]
+fn notifications_get(
+    monitor: tauri::State<'_, Arc<notifications::NotificationMonitor>>,
+) -> notifications::NotificationsState {
+    monitor.state()
+}
+
+#[tauri::command]
+fn downloads_get(
+    monitor: tauri::State<'_, Arc<downloads::DownloadsMonitor>>,
+) -> downloads::DownloadsState {
+    monitor.state()
+}
+
+// --------------------------------------------------------------------------
 // window / tray
 // --------------------------------------------------------------------------
 
@@ -1284,13 +1362,39 @@ fn show_window(app: tauri::AppHandle) -> Result<(), String> {
 fn quit_app(
     keyboard: tauri::State<'_, Arc<KeyboardManager>>,
     devices: tauri::State<'_, Arc<RawInputManager>>,
+    monitor: tauri::State<'_, Arc<mic::MicMonitor>>,
     app: tauri::AppHandle,
 ) -> Result<(), String> {
+    monitor.stop();
+    if let Some(monitor) = app.try_state::<Arc<stats::StatsMonitor>>() {
+        monitor.stop();
+    }
+    if let Some(monitor) = app.try_state::<Arc<notifications::NotificationMonitor>>() {
+        monitor.stop();
+    }
     devices.stop();
     keyboard.stop();
     logging::info("quit requested");
     app.exit(0);
     Ok(())
+}
+
+/// `(enabled, monitor, width)` from the saved config; `None` when never set.
+fn load_strip_setting(app: &tauri::AppHandle) -> Option<(bool, u32, u32)> {
+    let path = config_path(app);
+    let content = fs::read_to_string(&path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&content).ok()?;
+    let general = value.get("settings")?.get("general")?;
+    let enabled = general.get("stripWindow")?.as_bool()?;
+    let monitor = general
+        .get("stripMonitor")
+        .and_then(|value| value.as_u64())
+        .unwrap_or(0) as u32;
+    let width = general
+        .get("stripWidth")
+        .and_then(|value| value.as_u64())
+        .unwrap_or(strip::DEFAULT_WIDTH as u64) as u32;
+    Some((enabled, monitor, width))
 }
 
 fn load_minimize_setting(app: &tauri::AppHandle) -> Option<bool> {
@@ -1392,6 +1496,24 @@ pub fn run() {
             // Auto profile per app: watch the foreground window.
             focus::start(core.clone(), keyboard.clone());
 
+            // Microphone in-use / muted, for the header chip.
+            app.manage(mic::MicMonitor::start(app.handle().clone()));
+
+            // PC stats for the Stats view, and the opt-in notification list.
+            app.manage(stats::StatsMonitor::start(app.handle().clone()));
+            app.manage(notifications::NotificationMonitor::start(
+                app.handle().clone(),
+                core.clone(),
+            ));
+            app.manage(downloads::DownloadsMonitor::start(app.handle().clone()));
+
+            // The monitor strip, when it was left on last time.
+            if let Some((true, monitor, width)) = load_strip_setting(app.handle()) {
+                if let Err(error) = strip::show(app.handle(), monitor, width) {
+                    logging::warn(format!("stats strip did not open: {}", error));
+                }
+            }
+
             let remote_state = Arc::new(server::RemoteState::new());
             server::boot(app.handle(), &remote_state);
 
@@ -1403,12 +1525,35 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            // The stats strip is a second window; only the main window owns the
+            // keyboard engine and the hooks.
+            if window.label() != "main" {
+                return;
+            }
             if matches!(event, tauri::WindowEvent::Destroyed) {
                 if let Some(devices) = window.app_handle().try_state::<Arc<RawInputManager>>() {
                     devices.stop();
                 }
                 if let Some(keyboard) = window.app_handle().try_state::<Arc<KeyboardManager>>() {
                     keyboard.stop();
+                }
+                if let Some(monitor) = window.app_handle().try_state::<Arc<mic::MicMonitor>>() {
+                    monitor.stop();
+                }
+                if let Some(monitor) = window.app_handle().try_state::<Arc<stats::StatsMonitor>>() {
+                    monitor.stop();
+                }
+                if let Some(monitor) = window
+                    .app_handle()
+                    .try_state::<Arc<notifications::NotificationMonitor>>()
+                {
+                    monitor.stop();
+                }
+                if let Some(monitor) = window
+                    .app_handle()
+                    .try_state::<Arc<downloads::DownloadsMonitor>>()
+                {
+                    monitor.stop();
                 }
                 return;
             }
@@ -1438,6 +1583,15 @@ pub fn run() {
             cancel_power_action,
             trigger_button,
             get_app_state,
+            get_mic_state,
+            set_mic_muted,
+            stats_get_state,
+            stats_get_art,
+            notifications_get,
+            downloads_get,
+            strip_show,
+            strip_hide,
+            strip_is_open,
             get_gaming_mode,
             set_gaming_mode,
             get_keyboard_connected,

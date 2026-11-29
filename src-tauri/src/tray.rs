@@ -64,6 +64,17 @@ pub fn setup(app: &tauri::AppHandle, core: Arc<AppCore>, keyboard: Arc<KeyboardM
                 if let Some(devices) = app.try_state::<std::sync::Arc<crate::device::RawInputManager>>() {
                     devices.stop();
                 }
+                if let Some(monitor) = app.try_state::<std::sync::Arc<crate::mic::MicMonitor>>() {
+                    monitor.stop();
+                }
+                if let Some(monitor) = app.try_state::<std::sync::Arc<crate::stats::StatsMonitor>>() {
+                    monitor.stop();
+                }
+                if let Some(monitor) =
+                    app.try_state::<std::sync::Arc<crate::notifications::NotificationMonitor>>()
+                {
+                    monitor.stop();
+                }
                 menu_keyboard.stop();
                 app.exit(0);
             }

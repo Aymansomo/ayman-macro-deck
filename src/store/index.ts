@@ -143,6 +143,10 @@ function createDefaultConfig(): AppConfig {
         startMinimized: false,
         notifications: true,
         autoSwitchProfiles: true,
+        windowsNotifications: false,
+        stripWindow: false,
+        stripMonitor: 0,
+        stripWidth: 352,
       },
       keyboard: {
         ahkExecutablePath: "",
@@ -214,6 +218,10 @@ interface AppStore {
   removeSteamAccount: (account: string) => void;
   setGamingMode: (on: boolean) => void;
   setAutoSwitchProfiles: (enabled: boolean) => void;
+  setWindowsNotifications: (enabled: boolean) => void;
+  setStripWindow: (enabled: boolean) => void;
+  setStripMonitor: (monitor: number) => void;
+  setStripWidth: (width: number) => void;
   setKeyboardConnected: (connected: boolean) => void;
   loadConfig: (config: AppConfig) => void;
   saveConfig: () => Promise<void>;
@@ -660,6 +668,62 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }),
 
   setGamingMode: (on) => set({ isGamingMode: on }),
+
+  setStripWindow: (enabled) =>
+    set((state) => ({
+      config: {
+        ...state.config,
+        settings: {
+          ...state.config.settings,
+          general: {
+            ...state.config.settings.general,
+            stripWindow: enabled,
+          },
+        },
+      },
+    })),
+
+  setStripMonitor: (monitor) =>
+    set((state) => ({
+      config: {
+        ...state.config,
+        settings: {
+          ...state.config.settings,
+          general: {
+            ...state.config.settings.general,
+            stripMonitor: monitor,
+          },
+        },
+      },
+    })),
+
+  setStripWidth: (width) =>
+    set((state) => ({
+      config: {
+        ...state.config,
+        settings: {
+          ...state.config.settings,
+          general: {
+            ...state.config.settings.general,
+            stripWidth: Math.max(140, Math.min(520, Math.round(width))),
+          },
+        },
+      },
+    })),
+
+  setWindowsNotifications: (enabled) =>
+    set((state) => ({
+      config: {
+        ...state.config,
+        settings: {
+          ...state.config.settings,
+          general: {
+            ...state.config.settings.general,
+            windowsNotifications: enabled,
+          },
+        },
+      },
+    })),
 
   setAutoSwitchProfiles: (enabled) =>
     set((state) => ({
