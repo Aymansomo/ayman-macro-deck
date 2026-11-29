@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::Value;
 use tauri::Emitter;
-use windows::Win32::Foundation::CloseHandle;
+use windows::core::BOOL;
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
@@ -42,6 +43,9 @@ pub const ACTION_TYPES: &[&str] = &[
     "toggle_gaming_mode",
     "switch_profile",
     "keyboard_shortcut",
+    "discord_mute",
+    "discord_deafen",
+    "discord_hotkey",
     "play_sound",
     "media_play_pause",
     "media_next",
@@ -157,6 +161,7 @@ fn required_params(action_type: &str) -> &'static [&'static str] {
         "open_folder" => &["path"],
         "switch_profile" => &["profile"],
         "keyboard_shortcut" => &["keys"],
+        "discord_hotkey" => &["keys"],
         "play_sound" => &["path"],
         _ => &[],
     }
@@ -174,6 +179,25 @@ pub fn validate_type(action_type: &str) -> Result<(), String> {
 /// Full check used before executing an action.
 pub fn validate(action_type: &str, params: &Value) -> Result<(), String> {
     validate_type(action_type)?;
+
+    // A key combination is checked as soon as it is filled in: the Discord
+    // actions fall back to their own default when the field is left empty.
+    if matches!(
+        action_type,
+        "keyboard_shortcut" | "discord_hotkey" | "discord_mute" | "discord_deafen"
+    ) {
+        let filled = params
+            .as_object()
+            .and_then(|object| object.get("keys"))
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|keys| !keys.is_empty());
+        if let Some(keys) = filled {
+            if parse_shortcut_keys(keys).is_none() {
+                return Err(format!("\"{}\" is not a valid key combination", keys));
+            }
+        }
+    }
 
     let required = required_params(action_type);
     if required.is_empty() {
@@ -199,13 +223,6 @@ pub fn validate(action_type: &str, params: &Value) -> Result<(), String> {
                 "Action \"{}\" is missing \"{}\"",
                 action_type, key
             ));
-        }
-    }
-
-    if action_type == "keyboard_shortcut" {
-        let keys = object.get("keys").and_then(|v| v.as_str()).unwrap_or("");
-        if parse_shortcut_keys(keys).is_none() {
-            return Err(format!("\"{}\" is not a valid key combination", keys));
         }
     }
 
@@ -375,9 +392,16 @@ pub fn execute(action_type: &str, params: &Value) -> Result<Outcome, String> {
             let keys = params["keys"].as_str().ok_or("missing 'keys' parameter")?;
             let virtual_keys = parse_shortcut_keys(keys)
                 .ok_or_else(|| format!("\"{}\" is not a valid key combination", keys))?;
-            send_shortcut(&virtual_keys);
+            press_keys(&virtual_keys)?;
             Ok(Outcome::Done(format!("Sent shortcut: {}", keys)))
         }
+
+        // Discord has no public API for voice state, so the deck sends the key
+        // combination the user bound in Discord -> Settings -> Keybinds. Those
+        // keybinds work while Discord sits in the background.
+        "discord_mute" => send_discord_keys(params, "Ctrl+Shift+M", "Discord mute"),
+        "discord_deafen" => send_discord_keys(params, "Ctrl+Shift+D", "Discord headset"),
+        "discord_hotkey" => send_discord_keys(params, "", "Discord hotkey"),
 
         "play_sound" => {
             let path = params["path"].as_str().ok_or("missing 'path' parameter")?;
@@ -474,7 +498,7 @@ pub fn execute(action_type: &str, params: &Value) -> Result<Outcome, String> {
         }
 
         "show_desktop" => {
-            send_shortcut(&[0x5B, 0x44]);
+            press_keys(&[0x5B, 0x44])?;
             Ok(Outcome::Done("Showing the desktop".to_string()))
         }
 
@@ -844,23 +868,28 @@ pub fn run_button(core: &AppCore, button: &MacroButton) -> Vec<String> {
 }
 
 pub fn run_button_with(core: &AppCore, button: &MacroButton, context: RunContext) -> Vec<String> {
-    if button.toggle && !button.alternate_actions.is_empty() {
-        let on = core.toggle_state(&button.id);
-        let actions = if on {
-            &button.alternate_actions
-        } else {
-            &button.actions
-        };
-        let mut results = run_actions_with(core, actions, context);
-        results.push(if on {
-            "State: on".to_string()
-        } else {
-            "State: off".to_string()
-        });
-        return results;
+    if context.held && !button.long_press_actions.is_empty() {
+        // A hold runs its own set and leaves the tap toggle untouched.
+        return run_actions_with(core, &button.long_press_actions, context);
     }
 
-    run_actions_with(core, &button.actions, context)
+    let actions = press_actions(core, button);
+    run_actions_with(core, &actions, context)
+}
+
+/// The action set a short press runs. For a toggle button this alternates
+/// between `actions` (first press) and `alternate_actions` (the 2nd state).
+/// Every entry point - keypad, hook, phone remote, global hotkey - asks here,
+/// so the second state always answers instead of only the Tap set.
+pub fn press_actions(core: &AppCore, button: &MacroButton) -> Vec<ButtonAction> {
+    if button.toggle && !button.alternate_actions.is_empty() {
+        return if core.toggle_state(&button.id) {
+            button.alternate_actions.clone()
+        } else {
+            button.actions.clone()
+        };
+    }
+    button.actions.clone()
 }
 
 /// Runs every action of a button in order, applying state changes through `core`.
@@ -950,20 +979,285 @@ fn parse_shortcut_keys(keys: &str) -> Option<Vec<u16>> {
     names.iter().map(|name| key_name_to_vk(name)).collect()
 }
 
-fn send_shortcut(virtual_keys: &[u16]) {
-    let mut inputs: Vec<windows::Win32::UI::Input::KeyboardAndMouse::INPUT> = Vec::new();
-    for &vk in virtual_keys {
-        inputs.push(make_key_input(vk, false));
+/// How long a key stays down before it is released. A zero-length synthetic
+/// press is invisible to applications that poll the keyboard (Discord, games),
+/// so the hold time is what makes the combination register at all.
+const KEY_HOLD_MS: u64 = 60;
+/// Gap between the keys of a combination, like a real keyboard.
+const KEY_GAP_MS: u64 = 20;
+
+/// Hardware scan code of a virtual key. Discord and most native input hooks
+/// work on scan codes, not virtual keys, so the injected event has to carry one
+/// to look like a real key press.
+fn scan_code_of(vk: u16) -> u16 {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{MapVirtualKeyW, MAPVK_VK_TO_VSC};
+    unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u16 }
+}
+
+fn is_extended_key(vk: u16) -> bool {
+    matches!(vk, 0x21..=0x2E | 0x5B | 0x5C | 0x6F | 0xA3 | 0xA5)
+}
+
+fn make_scan_input(
+    scan: u16,
+    extended: bool,
+    key_up: bool,
+) -> windows::Win32::UI::Input::KeyboardAndMouse::INPUT {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+        KEYEVENTF_SCANCODE, VIRTUAL_KEY,
+    };
+
+    let mut flags = KEYEVENTF_SCANCODE;
+    if extended {
+        flags |= KEYEVENTF_EXTENDEDKEY;
     }
+    if key_up {
+        flags |= KEYEVENTF_KEYUP;
+    }
+
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(0),
+                wScan: scan,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    }
+}
+
+/// Sends one key down or up and reports a blocked press instead of pretending
+/// it worked (SendInput returns 0 when Windows refuses the input).
+fn send_key_once(vk: u16, key_up: bool) -> Result<(), String> {
+    use windows::Win32::Foundation::GetLastError;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT};
+
+    let scan = scan_code_of(vk);
+    let extended = is_extended_key(vk);
+    let input = if scan != 0 {
+        make_scan_input(scan, extended, key_up)
+    } else {
+        make_key_input(vk, key_up)
+    };
+    let sent = unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
+    if sent == 0 {
+        let error = unsafe { GetLastError() };
+        return Err(format!("Windows blocked the key press (error {})", error.0));
+    }
+    Ok(())
+}
+
+/// Presses a key combination the way a real keyboard does: the keys go down one
+/// at a time, stay held briefly, then come up in reverse order.
+fn press_keys(virtual_keys: &[u16]) -> Result<(), String> {
+    if virtual_keys.is_empty() {
+        return Err("no keys to press".to_string());
+    }
+
+    for (index, &vk) in virtual_keys.iter().enumerate() {
+        send_key_once(vk, false)?;
+        if index + 1 < virtual_keys.len() {
+            thread::sleep(Duration::from_millis(KEY_GAP_MS));
+        }
+    }
+    thread::sleep(Duration::from_millis(KEY_HOLD_MS));
     for &vk in virtual_keys.iter().rev() {
-        inputs.push(make_key_input(vk, true));
+        send_key_once(vk, true)?;
+        thread::sleep(Duration::from_millis(KEY_GAP_MS));
     }
+    Ok(())
+}
+
+/// Executable file name of a process, e.g. `Discord.exe`, so Discord's own
+/// window can be told apart from the windows of every other app.
+fn process_exe_name(process_id: u32) -> Option<String> {
     unsafe {
-        let _ = windows::Win32::UI::Input::KeyboardAndMouse::SendInput(
-            &inputs,
-            std::mem::size_of::<windows::Win32::UI::Input::KeyboardAndMouse::INPUT>() as i32,
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut name = None;
+        if Process32FirstW(snapshot, &mut entry).is_ok() {
+            loop {
+                if entry.th32ProcessID == process_id {
+                    let end = entry
+                        .szExeFile
+                        .iter()
+                        .position(|unit| *unit == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    name = Some(String::from_utf16_lossy(&entry.szExeFile[..end]));
+                    break;
+                }
+                if Process32NextW(snapshot, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snapshot);
+        name
+    }
+}
+
+struct DiscordWindowSearch {
+    found: Option<HWND>,
+}
+
+unsafe extern "system" fn collect_discord_window(hwnd: HWND, data: LPARAM) -> BOOL {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindow, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible, GW_OWNER,
+    };
+
+    let search = &mut *(data.0 as *mut DiscordWindowSearch);
+    if !IsWindowVisible(hwnd).as_bool() || GetWindowTextLengthW(hwnd) <= 0 {
+        return BOOL(1);
+    }
+    // Dialogs and popups carry an owner; only the main window counts.
+    if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
+        if !owner.0.is_null() {
+            return BOOL(1);
+        }
+    }
+
+    let mut process_id = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut process_id as *mut u32));
+    if process_id != 0
+        && process_exe_name(process_id)
+            .map(|name| name.eq_ignore_ascii_case("discord.exe"))
+            .unwrap_or(false)
+    {
+        search.found = Some(hwnd);
+        return BOOL(0);
+    }
+
+    BOOL(1)
+}
+
+/// Discord's visible main window, if the app is running with a window open.
+fn discord_window() -> Option<HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::EnumWindows;
+
+    let mut search = DiscordWindowSearch { found: None };
+    unsafe {
+        let _ = EnumWindows(
+            Some(collect_discord_window),
+            LPARAM(&mut search as *mut _ as isize),
         );
     }
+    search.found
+}
+
+/// Puts a window in front. Windows only lets the foreground process change the
+/// foreground window, so the deck briefly joins the current foreground thread's
+/// input queue when the plain call is refused.
+fn bring_to_front(hwnd: HWND) -> bool {
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId, IsIconic, SetForegroundWindow, ShowWindow,
+        SW_RESTORE,
+    };
+
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(hwnd);
+        if GetForegroundWindow() == hwnd {
+            return true;
+        }
+
+        let foreground = GetForegroundWindow();
+        let target = GetWindowThreadProcessId(foreground, None);
+        let current = GetCurrentThreadId();
+        if target == 0 || target == current {
+            return false;
+        }
+        let attached = AttachThreadInput(current, target, true).as_bool();
+        let _ = SetForegroundWindow(hwnd);
+        if attached {
+            let _ = AttachThreadInput(current, target, false);
+        }
+        GetForegroundWindow() == hwnd
+    }
+}
+
+/// Whether the deck had to activate Discord for this press, and the window to
+/// give the user back afterwards.
+struct ActivatedDiscord {
+    previous: Option<HWND>,
+}
+
+impl ActivatedDiscord {
+    fn activate() -> Self {
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+        let Some(discord) = discord_window() else {
+            return Self { previous: None };
+        };
+        let previous = unsafe { GetForegroundWindow() };
+        if previous == discord || !bring_to_front(discord) {
+            return Self { previous: None };
+        }
+        // Discord needs a moment to treat itself as the active window.
+        thread::sleep(Duration::from_millis(120));
+        Self {
+            previous: Some(previous),
+        }
+    }
+
+    fn active(&self) -> bool {
+        self.previous.is_some()
+    }
+
+    /// Gives the window the user was working in back to them.
+    fn release(&self) {
+        if let Some(previous) = self.previous {
+            if !previous.0.is_null() {
+                thread::sleep(Duration::from_millis(120));
+                if !bring_to_front(previous) {
+                    crate::logging::warn(
+                        "discord action: could not return focus to the previous window",
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Sends the keybind Discord listens for. An empty `keys` falls back to the
+/// action's own default combination; `discord_hotkey` has none and must be set.
+fn send_discord_keys(params: &Value, default: &str, label: &str) -> Result<Outcome, String> {
+    let activated = ActivatedDiscord::activate();
+    let result = press_discord_keys(params, default, label);
+    let brought_front = activated.active();
+    activated.release();
+    let outcome = result?;
+    if !brought_front {
+        return Ok(outcome);
+    }
+    Ok(Outcome::Done(format!(
+        "{} (Discord brought to front)",
+        outcome.message()
+    )))
+}
+
+fn press_discord_keys(params: &Value, default: &str, label: &str) -> Result<Outcome, String> {
+    let keys = params
+        .get("keys")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|keys| !keys.is_empty())
+        .unwrap_or(default);
+    if keys.is_empty() {
+        return Err(format!("{} needs a key combination", label));
+    }
+    let virtual_keys = parse_shortcut_keys(keys)
+        .ok_or_else(|| format!("\"{}\" is not a valid key combination", keys))?;
+    press_keys(&virtual_keys).map_err(|error| format!("{}: {}", label, error))?;
+    Ok(Outcome::Done(format!("{}: sent {}", label, keys)))
 }
 
 fn send_media_key(vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) {
@@ -1138,6 +1432,29 @@ mod tests {
     fn validates_shortcut_combinations() {
         assert!(validate("keyboard_shortcut", &json!({"keys": "Ctrl+Shift+M"})).is_ok());
         assert!(validate("keyboard_shortcut", &json!({"keys": "Ctrl+Banana"})).is_err());
+    }
+
+    #[test]
+    fn discord_actions_take_their_own_defaults() {
+        assert!(validate("discord_mute", &json!({})).is_ok());
+        assert!(validate("discord_deafen", &json!({})).is_ok());
+        assert!(validate("discord_mute", &json!({"keys": "Ctrl+Shift+M"})).is_ok());
+        assert!(validate("discord_deafen", &json!({"keys": "Ctrl+Banana"})).is_err());
+        assert!(
+            validate("discord_hotkey", &json!({})).is_err(),
+            "a custom Discord keybind has no default"
+        );
+    }
+
+    #[test]
+    fn key_combos_map_to_hardware_scan_codes() {
+        // Discord and games read scan codes: an event without one is ignored.
+        assert_eq!(scan_code_of(0x11), 0x1D, "Ctrl sits on scan 0x1D");
+        assert_eq!(scan_code_of(0x10), 0x2A, "Shift sits on scan 0x2A");
+        assert_eq!(scan_code_of(0x4D), 0x32, "M sits on scan 0x32");
+        assert_eq!(scan_code_of(0x44), 0x20, "D sits on scan 0x20");
+        assert!(is_extended_key(0x21), "PageUp is an extended key");
+        assert!(!is_extended_key(0x4D), "M is not an extended key");
     }
 
     #[test]

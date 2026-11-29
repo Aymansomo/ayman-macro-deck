@@ -136,6 +136,53 @@ export const ACTION_REGISTRY: ActionDefinition[] = [
     ],
   },
   {
+    type: "discord_mute",
+    name: "Discord: Mute Mic",
+    description:
+      "Toggles your Discord mic. Set the same keys in Discord → Settings → Keybinds → Toggle Mute",
+    icon: "🎙️",
+    paramSchema: [
+      {
+        key: "keys",
+        label: "Keys",
+        type: "keycapture",
+        defaultValue: "Ctrl+Shift+M",
+        placeholder: "Ctrl+Shift+M",
+      },
+    ],
+  },
+  {
+    type: "discord_deafen",
+    name: "Discord: Headset (Deafen)",
+    description:
+      "Toggles Discord deafen. Set the same keys in Discord → Settings → Keybinds → Toggle Deafen",
+    icon: "🎧",
+    paramSchema: [
+      {
+        key: "keys",
+        label: "Keys",
+        type: "keycapture",
+        defaultValue: "Ctrl+Shift+D",
+        placeholder: "Ctrl+Shift+D",
+      },
+    ],
+  },
+  {
+    type: "discord_hotkey",
+    name: "Discord: Any Keybind",
+    description:
+      "Sends any keybind you set in Discord (push to talk, camera, streamer mode, …)",
+    icon: "💬",
+    paramSchema: [
+      {
+        key: "keys",
+        label: "Keys",
+        type: "keycapture",
+        placeholder: "Ctrl+Shift+V",
+      },
+    ],
+  },
+  {
     type: "play_sound",
     name: "Play Sound",
     description: "Play an audio file such as a WAV or MP3",

@@ -299,12 +299,17 @@ impl AppCore {
         count
     }
 
-    /// Flips a toggle button and returns its new state.
+    /// Returns the state the next press of a toggle button runs and advances
+    /// it: the first press runs the Tap set (`false`), the next one the 2nd
+    /// state (`true`), and so on.
     pub fn toggle_state(&self, button_id: &str) -> bool {
         let mut toggles = self.toggles.lock().expect("toggle lock poisoned");
-        let entry = toggles.entry(button_id.to_string()).or_insert(false);
-        *entry = !*entry;
-        *entry
+        let state = toggles
+            .entry(button_id.to_string())
+            .or_insert(false);
+        let current = *state;
+        *state = !current;
+        current
     }
 
     pub fn toggle_values(&self) -> HashMap<String, bool> {

@@ -207,7 +207,7 @@ impl HookContext {
     /// Observes an event for diagnostics. Always returns; never blocks input.
     fn observe(&self, input: KeyInput) {
         let seen = self.events.fetch_add(1, Ordering::Relaxed);
-        if seen < 4 {
+        if seen < 40 {
             crate::logging::info(format!(
                 "observed key event #{} scan={} extended={} up={} injected={}",
                 seen + 1,
@@ -725,10 +725,14 @@ fn device_worker_loop(
             if let Some(pending) = pending.remove(&slot) {
                 let held = pending.started.elapsed();
                 let long_press = held >= long_press_threshold(&pending.button);
-                let actions = if long_press {
+                // A short press asks the shared toggle helper, so a 2nd state
+                // answers on the keypad too instead of always running Tap.
+                let pressed;
+                let actions: &[ButtonAction] = if long_press {
                     pending.button.long_press_actions.as_slice()
                 } else {
-                    pending.button.actions.as_slice()
+                    pressed = crate::actions::press_actions(&core, &pending.button);
+                    pressed.as_slice()
                 };
                 crate::logging::info(format!(
                     "{} on {} -> {} ({}, held {} ms)",
@@ -795,10 +799,13 @@ fn device_worker_loop(
             continue;
         }
 
+        // Toggle buttons alternate between `actions` and `alternate_actions`,
+        // so the action set comes from the shared press helper.
+        let actions = crate::actions::press_actions(&core, &button);
         fire_actions(
             &core,
             &button,
-            &button.actions,
+            &actions,
             &event.device_id,
             &event.key_id,
             false,
