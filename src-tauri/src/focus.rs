@@ -68,21 +68,49 @@ fn exe_name_for_pid(process_id: u32) -> Option<String> {
     }
 }
 
-/// Compares a linked app with a running executable by file name, ignoring case
-/// and a trailing `.exe`, so `Cyberpunk2077` and `Cyberpunk2077.exe` match.
-fn same_app(linked: &str, exe: &str) -> bool {
-    fn normalize(value: &str) -> String {
-        let trimmed = value.trim();
-        let name = Path::new(trimmed)
-            .file_name()
-            .map(|name| name.to_string_lossy().to_string())
-            .unwrap_or_else(|| trimmed.to_string());
-        let name = name.to_ascii_lowercase();
-        name.strip_suffix(".exe").unwrap_or(&name).to_string()
-    }
+/// Shortest name that may match by prefix, so `Fortnite` matches
+/// `FortniteClient-Win64-Shipping` while `Steam` does not match `ste`.
+const MIN_PREFIX: usize = 4;
 
-    let linked = normalize(linked);
-    !linked.is_empty() && linked == normalize(exe)
+/// File name of a linked app or of a running executable, lowercased and without
+/// its extension, so a shortcut and its process name land on the same text:
+/// `C:\\Users\\Ayman\\Desktop\\Discord.lnk` and `Discord.exe` both become
+/// `discord`.
+fn app_name(value: &str) -> String {
+    let trimmed = value.trim();
+    let file_name = Path::new(trimmed)
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| trimmed.to_string());
+    let lower = file_name.trim().to_ascii_lowercase();
+    match lower.rsplit_once('.') {
+        Some((stem, extension))
+            if !stem.is_empty() && extension.len() <= 5 && extension.chars().all(char::is_alphanumeric) =>
+        {
+            stem.to_string()
+        }
+        _ => lower,
+    }
+}
+
+/// Compares a linked app with a running executable by name, ignoring case, the
+/// extension and a common prefix.
+///
+/// A profile is usually linked from a desktop shortcut, which names the game
+/// rather than its process: `Fortnite.url` has to activate
+/// `FortniteClient-Win64-Shipping.exe`. Exact names win first, then a shared
+/// prefix of at least `MIN_PREFIX` characters.
+fn same_app(linked: &str, exe: &str) -> bool {
+    let linked = app_name(linked);
+    let exe = app_name(exe);
+    if linked.is_empty() || exe.is_empty() {
+        return false;
+    }
+    if linked == exe {
+        return true;
+    }
+    linked.chars().count().min(exe.chars().count()) >= MIN_PREFIX
+        && (exe.starts_with(&linked) || linked.starts_with(&exe))
 }
 
 fn switch_to(
@@ -236,5 +264,24 @@ mod tests {
         ));
         assert!(!same_app("Spotify.exe", "chrome.exe"));
         assert!(!same_app("", "chrome.exe"));
+    }
+
+    #[test]
+    fn desktop_shortcut_activates_the_game_process() {
+        // The link is a shortcut on the desktop; the game runs under its own
+        // name, so this is what makes an in-game profile come back.
+        assert!(same_app("Fortnite.url", "FortniteClient-Win64-Shipping.exe"));
+        assert!(same_app(
+            r"C:\Users\Ayman\OneDrive\Desktop\Fortnite.url",
+            "FortniteLauncher.exe"
+        ));
+        assert!(same_app("Discord.lnk", "Discord.exe"));
+        assert!(same_app("Fortnite", "FortniteClient-Win64-Shipping.exe"));
+    }
+
+    #[test]
+    fn short_names_do_not_match_by_prefix() {
+        assert!(!same_app("Ste", "Steam.exe"));
+        assert!(!same_app("Fortnite.url", "chrome.exe"));
     }
 }

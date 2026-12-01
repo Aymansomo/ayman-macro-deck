@@ -23,6 +23,109 @@ function validateTrigger(value: string): string {
     : "Use a key like Numpad1, Ctrl+Shift+Numpad4, KeyA or Scan035E0";
 }
 
+type ActionSetKey = "actions" | "longPressActions" | "alternateActions";
+
+const ACTION_SET_KEYS: ActionSetKey[] = [
+  "actions",
+  "longPressActions",
+  "alternateActions",
+];
+
+/** The app every "Control One App's Music" action of a list is set to. */
+function musicTargets(list: ButtonAction[] | undefined) {
+  const targets = new Map<string, string>();
+  for (const action of list ?? []) {
+    if (action.type === "media_app") {
+      targets.set(action.id, String(action.params.target ?? "").trim());
+    }
+  }
+  return targets;
+}
+
+/**
+ * The music actions of one button are one setting: a play/pause toggle keeps
+ * the same player in both halves. Copy an app that was just changed in one
+ * list into the other lists, where it is empty or still the app it replaced.
+ * An app deliberately set to something else is left alone.
+ */
+function withSyncedMusicApp(
+  next: MacroButton,
+  previous: MacroButton,
+  edited: ActionSetKey,
+): MacroButton {
+  const before = musicTargets(previous[edited]);
+  const after = musicTargets(next[edited]);
+  const changes: { from: string; to: string }[] = [];
+  after.forEach((to, id) => {
+    if (to === "") return;
+    const from = before.get(id) ?? "";
+    if (from !== to) changes.push({ from, to });
+  });
+  if (changes.length === 0) return next;
+
+  const synced: MacroButton = { ...next };
+  for (const key of ACTION_SET_KEYS) {
+    if (key === edited) continue;
+    const list = next[key];
+    if (!list?.length) continue;
+    synced[key] = list.map((action) => {
+      if (action.type !== "media_app") return action;
+      const current = String(action.params.target ?? "").trim();
+      const change = changes.find(
+        (candidate) => current === "" || current === candidate.from,
+      );
+      if (!change || current === change.to) return action;
+      return { ...action, params: { ...action.params, target: change.to } };
+    });
+  }
+  return synced;
+}
+
+/** Hand a music action that has no app the app the button's other music
+ * actions use, so a half-edited play/pause pair is not saved broken. */
+function withInheritedMusicApp(button: MacroButton): MacroButton {
+  const known = ACTION_SET_KEYS.flatMap((key) => button[key] ?? [])
+    .filter((action) => action.type === "media_app")
+    .map((action) => String(action.params.target ?? "").trim())
+    .find((target) => target !== "");
+  if (!known) return button;
+
+  let changed = false;
+  const next: MacroButton = { ...button };
+  for (const key of ACTION_SET_KEYS) {
+    const list = button[key];
+    if (!list?.length) continue;
+    next[key] = list.map((action) => {
+      if (
+        action.type !== "media_app" ||
+        String(action.params.target ?? "").trim() !== ""
+      ) {
+        return action;
+      }
+      changed = true;
+      return { ...action, params: { ...action.params, target: known } };
+    });
+  }
+  return changed ? next : button;
+}
+
+/** The first music action still missing its app, plus the list it lives in. */
+function musicActionWithoutApp(
+  button: MacroButton,
+): { key: ActionSetKey; name: string } | null {
+  for (const key of ACTION_SET_KEYS) {
+    for (const action of button[key] ?? []) {
+      if (
+        action.type === "media_app" &&
+        String(action.params.target ?? "").trim() === ""
+      ) {
+        return { key, name: action.name };
+      }
+    }
+  }
+  return null;
+}
+
 interface Props {
   button: MacroButton;
   onClose: () => void;
@@ -56,6 +159,7 @@ export function ButtonEditor({ button, onClose, running, lastAction }: Props) {
   const [showKeyInput, setShowKeyInput] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [triggerError, setTriggerError] = useState("");
+  const [actionError, setActionError] = useState("");
   const [appPickerError, setAppPickerError] = useState("");
   const [advancedOpen, setAdvancedOpen] = useState(false);
   // Which action set is being edited: tap, hold (long press) or the second
@@ -87,17 +191,64 @@ export function ButtonEditor({ button, onClose, running, lastAction }: Props) {
 
   const isDirty = JSON.stringify(draft) !== JSON.stringify(button);
 
+  // The player this button's music actions already use — handed to the editor
+  // so a newly added music action starts with the same app instead of empty.
+  const sharedMusicApp =
+    ACTION_SET_KEYS.flatMap((key) => draft[key] ?? [])
+      .filter((action) => action.type === "media_app")
+      .map((action) => String(action.params.target ?? "").trim())
+      .find((target) => target !== "") ?? "";
+
   const patch = (changes: Partial<MacroButton>) => {
     setDraft((prev) => ({ ...prev, ...changes }));
     setSaved(false);
+    setActionError("");
   };
 
-  const commit = async (target: MacroButton) => {
-    const error = validateTrigger(target.trigger ?? "");
+  /** Writes one action set back and carries a changed music app into the
+   * button's other music actions (tap ↔ hold ↔ toggle). */
+  const patchActions = (
+    key: ActionSetKey,
+    list: ButtonAction[],
+    extra: Partial<MacroButton> = {},
+  ) => {
+    setDraft((prev) => {
+      const merged: MacroButton = { ...prev, ...extra };
+      merged[key] = list;
+      return withSyncedMusicApp(merged, prev, key);
+    });
+    setSaved(false);
+    setActionError("");
+  };
+
+  const commit = async (draftButton: MacroButton) => {
+    const error = validateTrigger(draftButton.trigger ?? "");
     if (error) {
       setTriggerError(error);
       return;
     }
+
+    // A music action with no app does nothing at runtime (it is skipped with
+    // "missing target"), so take the app from its sibling actions and refuse
+    // to save while one is still empty.
+    const target = withInheritedMusicApp(draftButton);
+    const missing = musicActionWithoutApp(target);
+    if (missing) {
+      setActionTab(
+        missing.key === "actions"
+          ? "press"
+          : missing.key === "longPressActions"
+            ? "long"
+            : "alternate",
+      );
+      setActionError(
+        `Choose the app for “${missing.name}” before saving — a music action without an app never plays or pauses anything.`,
+      );
+      return;
+    }
+    setActionError("");
+    if (target !== draftButton) setDraft(target);
+
     updateButton(activeProfile.id, target);
     await saveConfig();
     const latestConfig = useAppStore.getState().config;
@@ -155,6 +306,14 @@ export function ButtonEditor({ button, onClose, running, lastAction }: Props) {
     }
   };
 
+  /** `C:\\...\\Discord.lnk` -> `Discord`, so a button that was named after an
+   * app is renamed again when another app replaces it. */
+  const appNameFromPath = (path: unknown) => {
+    const text = typeof path === "string" ? path.trim() : "";
+    const base = text.split(/[\\/]/).pop() ?? "";
+    return base.replace(/\.[^.]+$/, "").trim();
+  };
+
   const chooseApplication = async (actionId: string) => {
     setAppPickerError("");
     try {
@@ -184,17 +343,46 @@ export function ButtonEditor({ button, onClose, running, lastAction }: Props) {
         );
       // Functional update: the action was added a moment ago, so a value
       // captured before this dialog opened would drop it again.
-      setDraft((prev) => ({
-        ...prev,
-        name: prev.name.trim() ? prev.name : info.name,
-        description: prev.description.trim()
-          ? prev.description
-          : `Opens ${info.name}`,
-        imagePath: info.iconPath ?? prev.imagePath,
-        actions: patchSet(prev.actions) ?? [],
-        longPressActions: patchSet(prev.longPressActions),
-        alternateActions: patchSet(prev.alternateActions),
-      }));
+      setDraft((prev) => {
+        const picked = [
+          ...prev.actions,
+          ...(prev.longPressActions ?? []),
+          ...(prev.alternateActions ?? []),
+        ].find((action) => action.id === actionId);
+        const previousApp = appNameFromPath(picked?.params.path);
+        const normalizedName = prev.name.trim().toLowerCase();
+        const placeholderNames = [
+          `key ${prev.key || "—"}`,
+          prev.physicalKeyId ?? "",
+          prev.physicalKeyId ? keyLabel(prev.physicalKeyId) : "",
+        ]
+          .map((name) => name.trim().toLowerCase())
+          .filter(Boolean);
+        // Name and description follow the chosen app when they are still the
+        // generic slot label ("Key 3", "Numpad3") or the text the previous app
+        // left there. A name the user typed is kept.
+        const nameIsAutomatic =
+          !normalizedName ||
+          /^key \d+$/.test(normalizedName) ||
+          placeholderNames.includes(normalizedName) ||
+          (previousApp !== "" &&
+            normalizedName === previousApp.toLowerCase());
+        const descriptionIsAutomatic =
+          !prev.description.trim() ||
+          prev.description.trim() === `Opens ${previousApp}` ||
+          prev.description.trim() === `Opens ${prev.name.trim()}`;
+        return {
+          ...prev,
+          name: nameIsAutomatic ? info.name : prev.name,
+          description: descriptionIsAutomatic
+            ? `Opens ${info.name}`
+            : prev.description,
+          imagePath: info.iconPath ?? prev.imagePath,
+          actions: patchSet(prev.actions) ?? [],
+          longPressActions: patchSet(prev.longPressActions),
+          alternateActions: patchSet(prev.alternateActions),
+        };
+      });
       setSaved(false);
     } catch (error) {
       setAppPickerError(
@@ -546,10 +734,17 @@ export function ButtonEditor({ button, onClose, running, lastAction }: Props) {
             ))}
           </div>
 
+          {actionError && (
+            <p className="text-[10px] text-[var(--color-danger)] leading-relaxed">
+              {actionError}
+            </p>
+          )}
+
           {actionTab === "press" && (
             <ActionEditor
               actions={draft.actions}
-              onChange={(actions) => patch({ actions })}
+              onChange={(actions) => patchActions("actions", actions)}
+              mediaAppSeed={sharedMusicApp}
               onPickApplication={(actionId) => void chooseApplication(actionId)}
               appPickerError={appPickerError}
             />
@@ -582,11 +777,11 @@ export function ButtonEditor({ button, onClose, running, lastAction }: Props) {
               <ActionEditor
                 actions={draft.longPressActions ?? []}
                 onChange={(longPressActions) =>
-                  patch({
-                    longPressActions,
+                  patchActions("longPressActions", longPressActions, {
                     longPressMs: draft.longPressMs ?? 450,
                   })
                 }
+                mediaAppSeed={sharedMusicApp}
                 onPickApplication={(actionId) =>
                   void chooseApplication(actionId)
                 }
@@ -605,11 +800,11 @@ export function ButtonEditor({ button, onClose, running, lastAction }: Props) {
               <ActionEditor
                 actions={draft.alternateActions ?? []}
                 onChange={(alternateActions) =>
-                  patch({
-                    alternateActions,
+                  patchActions("alternateActions", alternateActions, {
                     toggle: alternateActions.length > 0,
                   })
                 }
+                mediaAppSeed={sharedMusicApp}
                 onPickApplication={(actionId) =>
                   void chooseApplication(actionId)
                 }

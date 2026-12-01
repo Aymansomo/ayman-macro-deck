@@ -51,9 +51,13 @@ pub const ACTION_TYPES: &[&str] = &[
     "media_next",
     "media_previous",
     "media_stop",
+    "media_app",
     "volume_up",
     "volume_down",
     "mute",
+    "mic_mute",
+    "move_window",
+    "close_app",
     "stop_all_audio",
     "open_page",
     "lock_workstation",
@@ -159,6 +163,9 @@ fn required_params(action_type: &str) -> &'static [&'static str] {
         "run_command" => &["command"],
         "run_ahk_script" => &["scriptPath"],
         "open_folder" => &["path"],
+        "move_window" => &["target"],
+        "close_app" => &["target"],
+        "media_app" => &["target"],
         "switch_profile" => &["profile"],
         "keyboard_shortcut" => &["keys"],
         "discord_hotkey" => &["keys"],
@@ -257,6 +264,25 @@ pub fn execute(action_type: &str, params: &Value) -> Result<Outcome, String> {
             let path = params["path"]
                 .as_str()
                 .ok_or("missing 'path' parameter")?;
+
+            // The button may ask for the app to land on a monitor, full screen
+            // or half: that path starts the app itself, waits for its window
+            // and places it the way a profile's launch-on-activate app does.
+            let placement = params
+                .get("placement")
+                .and_then(|value| value.as_str())
+                .unwrap_or("keep")
+                .trim()
+                .to_string();
+            if !placement.is_empty() && placement != "keep" {
+                let monitor = params
+                    .get("monitor")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("primary");
+                let line = crate::apps::launch_and_place_async(path, monitor, &placement)?;
+                return Ok(Outcome::Done(line));
+            }
+
             open_path(path)?;
             Ok(Outcome::Done(format!("Opened: {}", path)))
         }
@@ -403,6 +429,107 @@ pub fn execute(action_type: &str, params: &Value) -> Result<Outcome, String> {
         "discord_deafen" => send_discord_keys(params, "Ctrl+Shift+D", "Discord headset"),
         "discord_hotkey" => send_discord_keys(params, "", "Discord hotkey"),
 
+        // Window of an app that is already open: raise it, or put it on a
+        // monitor (full screen or one half) with the same rectangles a
+        // profile's launch-on-activate apps use.
+        "move_window" => {
+            let target = params["target"]
+                .as_str()
+                .ok_or("missing 'target' parameter")?
+                .trim()
+                .to_string();
+            let placement = params
+                .get("placement")
+                .and_then(|value| value.as_str())
+                .unwrap_or("keep")
+                .trim()
+                .to_string();
+            let monitor_reference = params
+                .get("monitor")
+                .and_then(|value| value.as_str())
+                .unwrap_or("primary");
+
+            let hwnd = crate::apps::window_for_target(&target).ok_or_else(|| {
+                format!("\"{}\": window not found — is it open?", target)
+            })?;
+
+            let moved = if placement.is_empty() || placement == "keep" {
+                None
+            } else {
+                let monitor = crate::apps::monitor_for(monitor_reference).ok_or_else(|| {
+                    format!(
+                        "Monitor \"{}\" not found — is it connected?",
+                        monitor_reference.trim()
+                    )
+                })?;
+                Some(
+                    crate::apps::move_app_window(hwnd, &monitor, &placement)
+                        .ok_or_else(|| format!("\"{}\" is not a valid placement", placement))?,
+                )
+            };
+            let raised = bring_to_front(hwnd);
+
+            Ok(Outcome::Done(match moved {
+                Some(where_) => format!("Moved {} to {}", target, where_),
+                None => format!(
+                    "Focused {}{}",
+                    target,
+                    if raised {
+                        ""
+                    } else {
+                        " (Windows refused to raise it)"
+                    }
+                ),
+            }))
+        }
+
+        "close_app" => {
+            let target = params["target"]
+                .as_str()
+                .ok_or("missing 'target' parameter")?
+                .trim();
+            if target.contains('\\') || target.contains('/') {
+                return Err("Use the executable name (e.g. Discord.exe), not a path".to_string());
+            }
+            let exe = if target.to_ascii_lowercase().ends_with(".exe") {
+                target.to_string()
+            } else {
+                format!("{}.exe", target)
+            };
+            if !crate::apps::is_running(&exe) {
+                return Ok(Outcome::Done(format!("{} is not running", exe)));
+            }
+
+            let force = params
+                .get("force")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false);
+            let mut command = StdCommand::new("taskkill");
+            command.args(["/IM", &exe]);
+            if force {
+                command.arg("/F");
+            }
+            let output = command
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|error| error.to_string())?;
+
+            if output.status.success() {
+                return Ok(Outcome::Done(if force {
+                    format!("Force-closed {}", exe)
+                } else {
+                    format!("Closed {}", exe)
+                }));
+            }
+
+            let message = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            Err(if message.is_empty() {
+                format!("Windows refused to close {} — try Force kill", exe)
+            } else {
+                format!("Could not close {}: {}", exe, message)
+            })
+        }
+
         "play_sound" => {
             let path = params["path"].as_str().ok_or("missing 'path' parameter")?;
             play_sound(path)?;
@@ -428,6 +555,17 @@ pub fn execute(action_type: &str, params: &Value) -> Result<Outcome, String> {
             Ok(Outcome::Done("Mute toggled".to_string()))
         }
 
+        // The capture device's own switch, so one key silences the microphone in
+        // every app at once (Discord, the game's voice chat, a browser).
+        "mic_mute" => {
+            let muted = crate::mic::toggle_muted()?;
+            Ok(Outcome::Done(if muted {
+                "Microphone muted".to_string()
+            } else {
+                "Microphone unmuted".to_string()
+            }))
+        }
+
         // Media keys are handled by whichever player owns the media session
         // (Spotify, a browser, Windows Media Player…), so they control music
         // without the app knowing anything about the player.
@@ -449,6 +587,21 @@ pub fn execute(action_type: &str, params: &Value) -> Result<Outcome, String> {
         "media_stop" => {
             send_media_key(windows::Win32::UI::Input::KeyboardAndMouse::VK_MEDIA_STOP);
             Ok(Outcome::Done("Music stopped".to_string()))
+        }
+
+        // Same idea, but aimed at one app: the Windows media session owned by
+        // this app alone is asked to play / pause / skip, so a browser or a
+        // game's music keeps playing.
+        "media_app" => {
+            let target = params["target"]
+                .as_str()
+                .ok_or("missing 'target' parameter")?;
+            let command = params
+                .get("command")
+                .and_then(|value| value.as_str())
+                .unwrap_or("toggle");
+            let line = crate::mediasessions::control(target, command)?;
+            Ok(Outcome::Done(line))
         }
 
         // Stops everything this deck is playing *and* asks the media session to

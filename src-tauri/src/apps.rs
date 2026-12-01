@@ -231,6 +231,137 @@ fn main_window(process_ids: &[u32]) -> Option<HWND> {
     find_window(process_ids, true)
 }
 
+/// Visible window of the first app whose executable name or window title
+/// matches `target`, for the "move / focus window" action.
+pub(crate) fn window_for_target(target: &str) -> Option<HWND> {
+    let wanted = target.trim().to_ascii_lowercase();
+    if wanted.is_empty() {
+        return None;
+    }
+    let wanted_name = wanted.trim_end_matches(".exe").to_string();
+
+    running_apps()
+        .into_iter()
+        .find(|app| {
+            let exe = Path::new(&app.path)
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            exe == wanted_name
+                || app.title.to_ascii_lowercase().contains(&wanted)
+                || app.path.to_ascii_lowercase().contains(&wanted_name)
+        })
+        .and_then(|app| main_window(&[app.pid]))
+}
+
+/// Monitor named by a "move window" action: `primary`, a device name such as
+/// `DISPLAY2`, or a 1-based number.
+pub(crate) fn monitor_for(reference: &str) -> Option<Monitor> {
+    let list = monitors();
+    let wanted = reference.trim().to_ascii_lowercase();
+    if wanted.is_empty() || wanted == "primary" || wanted == "main" {
+        return list
+            .iter()
+            .find(|monitor| monitor.primary)
+            .or_else(|| list.first())
+            .cloned();
+    }
+    if let Some(found) = list
+        .iter()
+        .find(|monitor| monitor.name.eq_ignore_ascii_case(&wanted))
+    {
+        return Some(found.clone());
+    }
+    let number: usize = wanted.trim_start_matches("monitor ").trim().parse().ok()?;
+    list.get(number.saturating_sub(1)).cloned()
+}
+
+/// True when a process with this executable name is running.
+pub(crate) fn is_running(exe_name: &str) -> bool {
+    let name = if exe_name.trim().to_ascii_lowercase().ends_with(".exe") {
+        exe_name.trim().to_string()
+    } else {
+        format!("{}.exe", exe_name.trim())
+    };
+    !process_ids(&name).is_empty()
+}
+
+/// Moves an open window to `monitor` with the same rectangles a profile's
+/// launch-on-activate apps use. Returns where it ended up.
+pub(crate) fn move_app_window(hwnd: HWND, monitor: &Monitor, placement: &str) -> Option<String> {
+    let placed = place_window(hwnd, monitor, placement)?;
+    Some(format!("{} ({})", placed.rect_text(), monitor.name))
+}
+
+/// Starts an app for the "Open Application" action and moves it to `monitor` in
+/// a background thread, so pressing the key never waits for a window (moving a
+/// window can take seconds on an app that restores its own bounds).
+///
+/// Everything that can be checked without waiting — a bad placement, a screen
+/// that is not connected, a path that does not exist — is checked here and
+/// returned as an error, so the deck reports a failed launch instead of a
+/// success. An app that is already open is moved, not started twice.
+pub(crate) fn launch_and_place_async(
+    path: &str,
+    monitor_reference: &str,
+    placement: &str,
+) -> Result<String, String> {
+    let placement = placement.trim().to_string();
+    if !placement_rect_ref(&placement) {
+        return Err(format!("\"{}\" is not a valid placement", placement));
+    }
+    let monitor = monitor_for(monitor_reference).ok_or_else(|| {
+        format!(
+            "Monitor \"{}\" not found — is it connected?",
+            monitor_reference.trim()
+        )
+    })?;
+
+    let app = ProfileApp {
+        id: String::new(),
+        path: path.trim().to_string(),
+        args: String::new(),
+        monitor: Some(monitor.index),
+        monitor_name: Some(monitor.name.clone()),
+        placement: Some(placement.clone()),
+        extra: Default::default(),
+    };
+
+    // A launch that cannot work would only fail inside the thread, after the deck
+    // already reported success. Shell targets (`explorer.exe shell:AppsFolder\…`)
+    // and documents are left to the launch itself.
+    let stored = PathBuf::from(app.path.trim());
+    let absolute = app.path.contains(":\\") || app.path.starts_with(r"\\");
+    if absolute && !stored.exists() {
+        return Err(format!("{}: not found — check the path", app.path));
+    }
+    if !absolute {
+        let name = stored
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if name.to_ascii_lowercase().ends_with(".exe") && locate_exe(&name).is_none() {
+            return Err(format!(
+                "{}: not found — use “Pick a running app…” to store the full path",
+                app.path
+            ));
+        }
+    }
+
+    let label = stored
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| app.path.clone());
+    let place_text = where_text(&monitor, &placement);
+
+    thread::spawn(move || {
+        let line = apply_one(&app);
+        crate::logging::info(format!("open action: {}", line));
+    });
+
+    Ok(format!("{}: opening on {}…", label, place_text))
+}
+
 /// Window an already running app hid into the tray, so it can be brought back.
 fn hidden_window(process_ids: &[u32]) -> Option<HWND> {
     find_window(process_ids, false)

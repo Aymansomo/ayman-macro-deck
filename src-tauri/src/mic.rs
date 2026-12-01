@@ -178,6 +178,34 @@ unsafe fn endpoint_volume() -> Result<IAudioEndpointVolume, String> {
         .map_err(|e| e.message())
 }
 
+/// Flips the default capture device's mute switch for a button action. The
+/// poller notices the change on its next tick (within a second) and updates the
+/// header chip, so the key and the chip always agree.
+///
+/// Returns the new state. Works whether or not the calling thread already has
+/// COM, without unbalancing the apartment that was there before.
+pub fn toggle_muted() -> Result<bool, String> {
+    unsafe {
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let result = endpoint_volume().and_then(|volume| {
+            let muted = volume.GetMute().map_err(|error| error.message())?.as_bool();
+            volume
+                .SetMute(!muted, std::ptr::null())
+                .map_err(|error| error.message())?;
+            Ok(!muted)
+        });
+        if com {
+            CoUninitialize();
+        }
+        let muted = result?;
+        crate::logging::info(format!(
+            "microphone {}",
+            if muted { "muted" } else { "unmuted" }
+        ));
+        Ok(muted)
+    }
+}
+
 fn read_muted() -> Option<bool> {
     unsafe {
         let volume = endpoint_volume().ok()?;

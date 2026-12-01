@@ -17,6 +17,7 @@ mod focus;
 mod keyid;
 mod keyboard;
 mod logging;
+mod mediasessions;
 mod mic;
 mod models;
 mod downloads;
@@ -717,6 +718,11 @@ fn apply_profile_apps(
 // --------------------------------------------------------------------------
 // system helpers used by the editor
 // --------------------------------------------------------------------------
+
+#[tauri::command]
+fn list_media_apps() -> Result<Vec<String>, String> {
+    mediasessions::apps()
+}
 
 #[tauri::command]
 fn list_audio_devices(sound_volume_view_path: String) -> Result<Vec<String>, String> {
@@ -1628,6 +1634,7 @@ pub fn run() {
             restore_data,
             open_data_folder,
             list_audio_devices,
+            list_media_apps,
             list_lnk_files,
             get_application_info,
             search_images,

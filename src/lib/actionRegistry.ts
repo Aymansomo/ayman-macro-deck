@@ -1,16 +1,41 @@
 import type { ActionDefinition } from "../types";
 import { invoke } from "@tauri-apps/api/core";
 import { useAppStore } from "../store";
+import { listMonitors } from "./backend";
 
 export const ACTION_REGISTRY: ActionDefinition[] = [
   {
     type: "open_application",
     name: "Open Application",
-    description: "Launch an application or open a shortcut",
+    description:
+      "Launch an application or open a shortcut — optionally on a chosen monitor, full screen or one half",
     icon: "📂",
     paramSchema: [
       { key: "path", label: "Application Path", type: "path", placeholder: "C:\\...\\app.exe or .lnk" },
+      {
+        key: "monitor",
+        label: "Monitor",
+        type: "select",
+        dynamic: "monitors",
+        defaultValue: "Primary",
+      },
+      {
+        key: "placement",
+        label: "Where",
+        type: "select",
+        options: ["keep", "full", "left", "right", "top", "bottom"],
+        defaultValue: "keep",
+      },
     ],
+    async loadOptions(paramKey) {
+      if (paramKey !== "monitor") return [];
+      try {
+        const monitors = await listMonitors();
+        return ["Primary", ...monitors.map((monitor) => monitor.name)];
+      } catch {
+        return ["Primary"];
+      }
+    },
   },
   {
     type: "open_url",
@@ -120,6 +145,68 @@ export const ACTION_REGISTRY: ActionDefinition[] = [
     ],
   },
   {
+    type: "move_window",
+    name: "Move / Focus Window",
+    description:
+      "Bring an app's window to the front, or move it to a monitor — full screen or one half",
+    icon: "🪟",
+    paramSchema: [
+      {
+        key: "target",
+        label: "App or window title",
+        type: "text",
+        placeholder: "Discord  ·  Discord.exe  ·  a window title",
+      },
+      {
+        key: "monitor",
+        label: "Monitor",
+        type: "select",
+        dynamic: "monitors",
+        defaultValue: "Primary",
+      },
+      {
+        key: "placement",
+        label: "Where",
+        type: "select",
+        options: ["keep", "full", "left", "right", "top", "bottom"],
+        defaultValue: "keep",
+      },
+    ],
+    async loadOptions(paramKey) {
+      if (paramKey !== "monitor") return [];
+      try {
+        const monitors = await listMonitors();
+        return [
+          "Primary",
+          ...monitors.map((monitor) => monitor.name),
+        ];
+      } catch {
+        return ["Primary"];
+      }
+    },
+  },
+  {
+    type: "close_app",
+    name: "Close / Kill App",
+    description:
+      "Close an app by its executable name; Force kill when it hangs",
+    icon: "⛔",
+    paramSchema: [
+      {
+        key: "target",
+        label: "Executable",
+        type: "text",
+        placeholder: "Discord.exe  ·  FortniteClient-Win64-Shipping.exe",
+      },
+      {
+        key: "force",
+        label: "Force kill",
+        type: "boolean",
+        defaultValue: false,
+      },
+    ],
+  },
+  {
     type: "toggle_gaming_mode",
     name: "Toggle Gaming Mode",
     description: "Toggle ScrollLock-based gaming mode",
@@ -225,6 +312,28 @@ export const ACTION_REGISTRY: ActionDefinition[] = [
     paramSchema: [],
   },
   {
+    type: "media_app",
+    name: "Control One App's Music",
+    description:
+      "Play, pause or skip only the app you name instead of every player — e.g. pause Spotify without touching a game's music",
+    icon: "🎧",
+    paramSchema: [
+      {
+        key: "target",
+        label: "App",
+        type: "text",
+        placeholder: "sonora  ·  spotify  ·  chrome",
+      },
+      {
+        key: "command",
+        label: "Do",
+        type: "select",
+        options: ["toggle", "play", "pause", "next", "previous"],
+        defaultValue: "toggle",
+      },
+    ],
+  },
+  {
     type: "volume_up",
     name: "Volume Up",
     description: "Increase system volume",
@@ -243,6 +352,14 @@ export const ACTION_REGISTRY: ActionDefinition[] = [
     name: "Mute/Unmute",
     description: "Toggle system mute",
     icon: "🔇",
+    paramSchema: [],
+  },
+  {
+    type: "mic_mute",
+    name: "Mute Microphone (system)",
+    description:
+      "Mute or unmute the default microphone for every app at once — Discord, the game's voice chat, a browser",
+    icon: "🎤",
     paramSchema: [],
   },
   {

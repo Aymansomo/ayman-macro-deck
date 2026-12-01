@@ -9,11 +9,15 @@ import {
 } from "../lib/actionRegistry";
 import type { ActionDefinition, ButtonAction, ParamField } from "../types";
 
+
 interface Props {
   actions: ButtonAction[];
   onChange: (actions: ButtonAction[]) => void;
   onPickApplication: (actionId: string) => void;
   appPickerError?: string;
+  /** The app this button's other music actions already use, so a new music
+   * action starts with the same player instead of an empty field. */
+  mediaAppSeed?: string;
 }
 
 /**
@@ -25,6 +29,7 @@ export function ActionEditor({
   onChange,
   onPickApplication,
   appPickerError,
+  mediaAppSeed,
 }: Props) {
   const [pickerOpen, setPickerOpen] = useState(actions.length === 0);
   const [query, setQuery] = useState("");
@@ -39,6 +44,9 @@ export function ActionEditor({
 
   const addAction = (type: string) => {
     const action = createAction(type);
+    if (type === "media_app" && mediaAppSeed) {
+      action.params = { ...action.params, target: mediaAppSeed };
+    }
     onChange([...actions, action]);
     setPickerOpen(false);
     setQuery("");
@@ -251,6 +259,12 @@ export function ActionEditor({
 
       {appPickerError && (
         <p className="text-[10px] text-[var(--color-danger)]">{appPickerError}</p>
+      )}
+      {mediaAppSeed && actions.some((action) => action.type === "media_app") && (
+        <p className="text-[10px] text-[var(--color-text-muted)]">
+          Music actions of this button share one app ({mediaAppSeed}) — changing
+          it here changes it in Tap, Hold and the second press too.
+        </p>
       )}
     </div>
   );
@@ -470,6 +484,101 @@ function ShortcutRecorder({
   );
 }
 
+/**
+ * Pick the one app whose music a button controls. The text stays editable, so
+ * the app can be swapped by hand or from the list of players that are open.
+ */
+function MediaAppField({
+  label,
+  placeholder,
+  value,
+  onChange,
+}: {
+  label: string;
+  placeholder?: string;
+  value: string;
+  onChange: (value: string) => void;
+}) {
+  const [apps, setApps] = useState<string[]>([]);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [loading, setLoading] = useState(false);
+
+  const togglePicker = async () => {
+    if (pickerOpen) {
+      setPickerOpen(false);
+      return;
+    }
+    setPickerOpen(true);
+    setLoading(true);
+    try {
+      setApps(await invoke<string[]>("list_media_apps"));
+    } catch {
+      setApps([]);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div>
+      <label className="text-[10px] text-[var(--color-text-muted)] mb-1 block">
+        {label}
+      </label>
+      <div className="flex gap-1.5">
+        <input
+          type="text"
+          value={value}
+          onChange={(event) => onChange(event.target.value)}
+          placeholder={placeholder}
+          className="flex-1 min-w-0 px-2 py-1.5 rounded-md bg-[var(--color-bg-primary)] border border-[var(--color-border)] text-[11px] text-[var(--color-text-primary)] placeholder:text-[var(--color-text-muted)] font-mono outline-none focus:border-[var(--color-accent)] transition-colors"
+        />
+        <button
+          type="button"
+          onClick={() => void togglePicker()}
+          className="px-2.5 py-1.5 rounded-md text-[11px] font-medium bg-[var(--color-accent)]/15 border border-[var(--color-accent)]/40 text-[var(--color-accent)] hover:bg-[var(--color-accent)]/25 transition-colors cursor-pointer whitespace-nowrap"
+        >
+          {pickerOpen ? "Close" : "Choose app…"}
+        </button>
+      </div>
+      {pickerOpen && (
+        <div className="mt-1.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-bg-primary)] p-1 max-h-40 overflow-auto">
+          {loading && (
+            <p className="px-2 py-1.5 text-[10px] text-[var(--color-text-muted)]">
+              Looking for apps that have music open…
+            </p>
+          )}
+          {!loading && apps.length === 0 && (
+            <p className="px-2 py-1.5 text-[10px] text-[var(--color-text-muted)] leading-relaxed">
+              No app has music open right now. Start a song in it, then press
+              Choose app… again — or type its name.
+            </p>
+          )}
+          {apps.map((app) => (
+            <button
+              key={app}
+              type="button"
+              onClick={() => {
+                onChange(app);
+                setPickerOpen(false);
+              }}
+              className={`w-full text-left px-2 py-1.5 rounded-md text-[11px] transition-colors cursor-pointer ${
+                app.toLowerCase() === value.trim().toLowerCase()
+                  ? "bg-[var(--color-accent)]/20 text-[var(--color-accent)]"
+                  : "text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-card)] hover:text-[var(--color-text-primary)]"
+              }`}
+            >
+              {app}
+            </button>
+          ))}
+        </div>
+      )}
+      <p className="text-[10px] text-[var(--color-text-muted)] mt-1">
+        The app that plays your music — pick it from the list or type its name.
+      </p>
+    </div>
+  );
+}
+
 function ParamInput({
   field,
   def,
@@ -504,8 +613,12 @@ function ParamInput({
       setLoading(true);
       def
         .loadOptions(field.key)
-        .then((opts) => {
-          if (!cancelled) setOptions(opts);
+        .then((loaded) => {
+          // An action that loads one field dynamically (the monitor list, the
+          // audio devices) must not wipe the fixed choices of its other fields.
+          if (!cancelled) {
+            setOptions(loaded.length > 0 ? loaded : (field.options ?? []));
+          }
         })
         .finally(() => {
           if (!cancelled) setLoading(false);
@@ -646,6 +759,19 @@ function ParamInput({
           Picking an app fills its icon, name and description automatically.
         </p>
       </div>
+    );
+  }
+
+  // The app that owns the music: a name you can type, and a Choose app… button
+  // that lists the apps Windows has a media session for right now.
+  if (def.type === "media_app" && field.key === "target") {
+    return (
+      <MediaAppField
+        label={field.label}
+        placeholder={field.placeholder}
+        value={String(value)}
+        onChange={onChange}
+      />
     );
   }
 
