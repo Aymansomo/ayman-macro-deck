@@ -68,6 +68,10 @@ pub const ACTION_TYPES: &[&str] = &[
     "show_desktop",
     "task_manager",
     "screenshot",
+    "obs_clip",
+    "obs_buffer_stop",
+    "obs_record_start",
+    "obs_record_stop",
     "empty_recycle_bin",
 ];
 
@@ -663,6 +667,36 @@ pub fn execute(action_type: &str, params: &Value) -> Result<Outcome, String> {
         "screenshot" => {
             let path = take_screenshot()?;
             Ok(Outcome::Done(format!("Screenshot saved: {}", path)))
+        }
+
+        // OBS keeps the last N seconds of gameplay in its replay buffer; saving
+        // it writes a clip. The app is started first when it is not running.
+        "obs_clip" => {
+            let seconds = params
+                .get("seconds")
+                .and_then(|value| {
+                    value
+                        .as_u64()
+                        .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+                })
+                .unwrap_or(30);
+            let line = crate::obs::save_clip(seconds)?;
+            Ok(Outcome::Done(line))
+        }
+
+        "obs_buffer_stop" => {
+            let line = crate::obs::stop_replay_buffer()?;
+            Ok(Outcome::Done(line))
+        }
+
+        "obs_record_start" => {
+            let line = crate::obs::start_recording()?;
+            Ok(Outcome::Done(line))
+        }
+
+        "obs_record_stop" => {
+            let line = crate::obs::stop_recording()?;
+            Ok(Outcome::Done(line))
         }
 
         "empty_recycle_bin" => {

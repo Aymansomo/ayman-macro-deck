@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 use windows::core::BOOL;
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
 };
@@ -27,8 +27,8 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsWindowVisible, SetWindowPos, ShowWindow, GW_OWNER, HWND_TOP,
-    SWP_SHOWWINDOW, SW_RESTORE,
+    GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SetForegroundWindow, SetWindowPos,
+    ShowWindow, GW_OWNER, HWND_TOP, SWP_SHOWWINDOW, SW_MINIMIZE, SW_RESTORE, WM_CLOSE,
 };
 
 use crate::models::ProfileApp;
@@ -324,6 +324,8 @@ pub(crate) fn launch_and_place_async(
         monitor: Some(monitor.index),
         monitor_name: Some(monitor.name.clone()),
         placement: Some(placement.clone()),
+        on_exit: None,
+        launch: None,
         extra: Default::default(),
     };
 
@@ -928,7 +930,13 @@ fn apply_one(app: &ProfileApp) -> String {
             else {
                 continue;
             };
+            if wants_minimized(app) {
+                minimize_window(window);
+                crate::logging::info(format!("profile app: started {} minimized", app.path));
+                return format!("{}: started minimized", label);
+            }
             let Some(monitor) = &monitor else {
+                bring_to_front(window);
                 crate::logging::info(format!("profile app: started {}", app.path));
                 return format!("{}: started", label);
             };
@@ -965,14 +973,56 @@ fn apply_one(app: &ProfileApp) -> String {
         window = main_window(&ids).or_else(|| hidden_window(&ids));
     }
     let Some(window) = window else {
+        if wants_minimized(app) {
+            crate::logging::info(format!("profile app: {} is running in the tray", app.path));
+            return format!("{}: already running (tray)", label);
+        }
+        // Discord, Steam and other tray apps destroy their window when closed
+        // to the tray. Starting them again does not open a second copy: the
+        // running instance answers by showing its window.
+        if let Err(error) = launch(&target.path, &app.args) {
+            crate::logging::warn(format!("profile app: {}", error));
+            return format!("{}: running, but no window found", label);
+        }
+        for _ in 0..WINDOW_WAIT_STEPS {
+            thread::sleep(WINDOW_WAIT_STEP);
+            let Some(window) = main_window(&ids).or_else(|| hidden_window(&ids)) else {
+                continue;
+            };
+            if wants_minimized(app) {
+                minimize_window(window);
+                return format!("{}: minimized", label);
+            }
+            bring_to_front(window);
+            crate::logging::info(format!(
+                "profile app: {} was in the tray, reopened",
+                app.path
+            ));
+            return format!("{}: reopened from the tray", label);
+        }
         crate::logging::warn(format!(
             "profile app: {} is running but has no window to place",
             app.path
         ));
-        return format!("{}: running, but no window found to place", label);
+        return format!("{}: running, but no window appeared", label);
     };
+    if wants_minimized(app) {
+        minimize_window(window);
+        crate::logging::info(format!(
+            "profile app: {} is already running, minimized",
+            app.path
+        ));
+        return format!("{}: minimized", label);
+    }
     let Some(monitor) = &monitor else {
-        return format!("{}: already running", label);
+        // Already open but hidden in the tray or behind other windows: without
+        // this the app looks like it never came back.
+        bring_to_front(window);
+        crate::logging::info(format!(
+            "profile app: {} is already running, brought to the front",
+            app.path
+        ));
+        return format!("{}: already running — brought to the front", label);
     };
 
     report_placement(
@@ -984,6 +1034,27 @@ fn apply_one(app: &ProfileApp) -> String {
         placement,
         note.as_deref(),
     )
+}
+
+/// True when the profile wants this app out of the way (taskbar) instead of on
+/// screen.
+fn wants_minimized(app: &ProfileApp) -> bool {
+    app.launch.as_deref() == Some("minimized")
+}
+
+/// Brings a window back on screen and gives it the focus, for an app that was
+/// already open in the tray or behind other windows.
+fn bring_to_front(hwnd: HWND) {
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+fn minimize_window(hwnd: HWND) {
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_MINIMIZE);
+    }
 }
 
 /// Cheap check that a placement string does something.
@@ -1023,6 +1094,66 @@ pub fn apply_reporting(apps: &[ProfileApp], report: impl Fn(String, bool) + Send
 /// Fire-and-forget run, used when a profile becomes active.
 pub fn apply(apps: &[ProfileApp]) {
     apply_reporting(apps, |_, _| {});
+}
+
+/// Runs the "when this profile is left" behavior of its apps: one set to
+/// `close` gets its normal close message (so it saves and quits — or hides to
+/// its tray — the way it wants) and one set to `minimize` is sent to the
+/// taskbar. Apps set to `keep` are left alone.
+pub fn run_exit(apps: &[ProfileApp]) {
+    let exiting: Vec<ProfileApp> = apps
+        .iter()
+        .filter(|app| {
+            !app.path.trim().is_empty()
+                && matches!(app.on_exit.as_deref(), Some("close") | Some("minimize"))
+        })
+        .cloned()
+        .collect();
+    if exiting.is_empty() {
+        return;
+    }
+
+    thread::spawn(move || {
+        for app in exiting {
+            let line = exit_one(&app);
+            crate::logging::info(format!("profile exit: {}", line));
+        }
+    });
+}
+
+fn exit_one(app: &ProfileApp) -> String {
+    let target = resolve_target(app);
+    let label = target
+        .path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| app.path.clone());
+
+    let ids = process_ids(&target.exe_name);
+    if ids.is_empty() {
+        return format!("{}: not running", label);
+    }
+    let Some(window) = main_window(&ids).or_else(|| hidden_window(&ids)) else {
+        return format!("{}: running without a window", label);
+    };
+
+    if app.on_exit.as_deref() == Some("minimize") {
+        unsafe {
+            let _ = ShowWindow(window, SW_MINIMIZE);
+        }
+        return format!("{}: minimized", label);
+    }
+
+    unsafe {
+        let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+    for _ in 0..25 {
+        thread::sleep(Duration::from_millis(200));
+        if process_ids(&target.exe_name).is_empty() {
+            return format!("{}: closed", label);
+        }
+    }
+    format!("{}: asked to close, but it is still running", label)
 }
 
 #[cfg(test)]

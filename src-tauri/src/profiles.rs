@@ -185,10 +185,20 @@ pub fn delete(core: &Arc<AppCore>, id: &str) -> Result<(), String> {
 
 pub fn set_active(core: &Arc<AppCore>, id: &str) -> Result<(), String> {
     let mut config = core.config();
+    let previous_apps = if config.active_profile_id != id {
+        config
+            .profile(&config.active_profile_id)
+            .map(|profile| profile.apps.clone())
+    } else {
+        None
+    };
     set_active_in(&mut config, id)?;
     let apps = config.profile(id).map(|p| p.apps.clone()).unwrap_or_default();
     core.set_config(config)?;
     crate::apps::apply(&apps);
+    if let Some(previous_apps) = previous_apps {
+        crate::apps::run_exit(&previous_apps);
+    }
     Ok(())
 }
 

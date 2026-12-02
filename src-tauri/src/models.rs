@@ -89,6 +89,13 @@ pub struct ProfileApp {
     pub monitor_name: Option<String>,
     /// `full`, `left`, `right`, `top`, `bottom` or `keep`.
     pub placement: Option<String>,
+    /// What happens to this app when the profile is left again (the linked app
+    /// closed, or another profile was chosen): `keep` (default), `minimize` or
+    /// `close`.
+    pub on_exit: Option<String>,
+    /// How the app is shown when the profile starts it, or when it is already
+    /// running: `screen` (default — brought to the front) or `minimized`.
+    pub launch: Option<String>,
     #[serde(flatten)]
     pub extra: JsonObject,
 }
@@ -102,6 +109,8 @@ impl Default for ProfileApp {
             monitor: None,
             monitor_name: None,
             placement: None,
+            on_exit: None,
+            launch: None,
             extra: JsonObject::new(),
         }
     }

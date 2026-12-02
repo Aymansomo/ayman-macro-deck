@@ -22,6 +22,7 @@ mod mic;
 mod models;
 mod downloads;
 mod notifications;
+mod obs;
 mod profiles;
 mod server;
 mod shortcut;

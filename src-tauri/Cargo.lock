@@ -236,12 +236,14 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 name = "ayman-macro-deck"
 version = "0.3.6"
 dependencies = [
+ "base64 0.22.1",
  "open",
  "rand",
  "reqwest 0.12.28",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",

@@ -449,6 +449,45 @@ export const ACTION_REGISTRY: ActionDefinition[] = [
     paramSchema: [],
   },
   {
+    type: "obs_clip",
+    name: "OBS: Save Clip",
+    description:
+      "Start OBS Studio if it is closed, keep the last seconds of gameplay in the replay buffer and save it as a clip",
+    icon: "🎬",
+    paramSchema: [
+      {
+        key: "seconds",
+        label: "Clip length",
+        type: "select",
+        options: ["15", "30", "60", "90", "120"],
+        defaultValue: "60",
+      },
+    ],
+  },
+  {
+    type: "obs_buffer_stop",
+    name: "OBS: Stop Clip Buffer",
+    description:
+      "Stop the replay buffer so nothing more is kept in memory — the next OBS: Save Clip press starts it again",
+    icon: "⏸️",
+    paramSchema: [],
+  },
+  {
+    type: "obs_record_start",
+    name: "OBS: Start Recording",
+    description:
+      "Start OBS Studio if it is closed and begin recording until OBS: Stop Recording is pressed",
+    icon: "⏺️",
+    paramSchema: [],
+  },
+  {
+    type: "obs_record_stop",
+    name: "OBS: Stop Recording",
+    description: "Stop the OBS recording and save the file",
+    icon: "⏹️",
+    paramSchema: [],
+  },
+  {
     type: "empty_recycle_bin",
     name: "Empty Recycle Bin",
     description: "Delete everything in the Recycle Bin",

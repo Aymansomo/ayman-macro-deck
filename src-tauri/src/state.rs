@@ -198,13 +198,27 @@ impl AppCore {
         // The page each profile had open is remembered per profile, so switching
         // away and back returns to it instead of resetting to the main page.
 
-        {
+        // Leaving a profile gives its apps their "when left" behavior: close or
+        // minimize the ones the profile started (e.g. OBS and Discord when the
+        // game is closed and the deck returns to Normal).
+        let previous_apps = {
             let mut config = self.config.write().expect("config lock poisoned");
+            let leaving = if config.active_profile_id != id {
+                config
+                    .profile(&config.active_profile_id)
+                    .map(|profile| profile.apps.clone())
+            } else {
+                None
+            };
             config.active_profile_id = id;
-        }
+            leaving
+        };
 
         // Apps configured on the profile start (or move) in the background.
         crate::apps::apply(&apps);
+        if let Some(previous_apps) = previous_apps {
+            crate::apps::run_exit(&previous_apps);
+        }
     }
 
     /// Open deck page for a profile, if any. A stored page that no longer

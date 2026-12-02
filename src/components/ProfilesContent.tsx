@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, type ReactNode } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useAppStore } from "../store";
 import {
@@ -13,6 +13,12 @@ import {
 import type { ProfileApp } from "../types";
 import { ConfirmationDialog } from "./ConfirmationDialog";
 
+const EXITS: { value: NonNullable<ProfileApp["onExit"]>; label: string }[] = [
+  { value: "keep", label: "When left: keep" },
+  { value: "minimize", label: "When left: minimize" },
+  { value: "close", label: "When left: close" },
+];
+
 const PLACEMENTS: { value: NonNullable<ProfileApp["placement"]>; label: string }[] = [
   { value: "keep", label: "No move" },
   { value: "full", label: "Full screen" },
@@ -21,6 +27,25 @@ const PLACEMENTS: { value: NonNullable<ProfileApp["placement"]>; label: string }
   { value: "top", label: "Top half" },
   { value: "bottom", label: "Bottom half" },
 ];
+
+const LAUNCHES: { value: NonNullable<ProfileApp["launch"]>; label: string }[] = [
+  { value: "screen", label: "On screen" },
+  { value: "minimized", label: "Minimized" },
+];
+
+const SELECT_CLASS =
+  "h-[26px] max-w-[170px] px-1.5 rounded-md bg-[var(--color-bg-card)] border border-[var(--color-border)] text-[10px] text-[var(--color-text-secondary)] outline-none cursor-pointer hover:border-[var(--color-border-hover)] focus:border-[var(--color-accent)] transition-colors";
+
+function Field({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div className="flex flex-col gap-1 min-w-0">
+      <span className="text-[9px] uppercase tracking-wider text-[var(--color-text-muted)]">
+        {label}
+      </span>
+      {children}
+    </div>
+  );
+}
 
 function appName(path: string): string {
   return path.split(/[\\/]/).pop() || path;
@@ -232,7 +257,9 @@ export function ProfilesContent() {
             Link a profile to an app and it switches automatically while that
             app is in front — and back to the previous profile when it closes.
             A profile can also start apps and place their window on a monitor,
-            full screen or as one half of a split screen.
+            full screen or as one half of a split screen — and close or minimize
+            them again when the profile is left. Start says whether an app opens
+            on screen (brought to the front) or minimized.
           </p>
           <div className="space-y-2">
             {config.profiles.map((profile) => {
@@ -318,86 +345,171 @@ export function ProfilesContent() {
                           {(profile.apps ?? []).map((app) => (
                             <div
                               key={app.id}
-                              className="flex items-center gap-1.5 flex-wrap rounded-md border border-[var(--color-border)] bg-[var(--color-bg-primary)] px-2 py-1"
+                              className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg-primary)]/70 px-2.5 py-2 space-y-2"
                             >
-                              <span
-                                className="text-[10px] font-mono text-[var(--color-text-secondary)] truncate max-w-[160px]"
-                                title={app.path}
-                              >
-                                {appName(app.path)}
-                              </span>
-                              <select
-                                value={
-                                  app.monitorName &&
-                                  monitors.some((m) => m.name === app.monitorName)
-                                    ? app.monitorName
-                                    : String(app.monitor ?? 0)
-                                }
-                                onChange={(event) => {
-                                  // Store the device name too: the index moves
-                                  // when screens are rearranged, the name does not.
-                                  const picked = monitors.find(
-                                    (m) => m.name === event.target.value,
-                                  );
-                                  changeApp(profile.id, app.id, {
-                                    monitor: picked?.index ?? 0,
-                                    monitorName: picked?.name,
-                                  });
-                                }}
-                                className="text-[10px] px-1 py-0.5 rounded bg-[var(--color-bg-card)] border border-[var(--color-border)] text-[var(--color-text-secondary)] outline-none cursor-pointer"
-                                title="Monitor this app opens on"
-                              >
-                                {monitors.length === 0 && (
-                                  <option value="0">Monitor 1</option>
-                                )}
-                                {monitors.map((monitor) => (
-                                  <option key={monitor.name} value={monitor.name}>
-                                    Monitor {monitor.index + 1}
-                                    {monitor.primary ? " (main)" : ""} ·{" "}
-                                    {monitor.width}×{monitor.height}
-                                  </option>
-                                ))}
-                              </select>
-                              <select
-                                value={app.placement ?? "keep"}
-                                onChange={(event) =>
-                                  changeApp(profile.id, app.id, {
-                                    placement: event.target
-                                      .value as NonNullable<ProfileApp["placement"]>,
-                                  })
-                                }
-                                className="text-[10px] px-1 py-0.5 rounded bg-[var(--color-bg-card)] border border-[var(--color-border)] text-[var(--color-text-secondary)] outline-none cursor-pointer"
-                                title="Where the window is placed"
-                              >
-                                {PLACEMENTS.map((option) => (
-                                  <option key={option.value} value={option.value}>
-                                    {option.label}
-                                  </option>
-                                ))}
-                              </select>
+                              <div className="flex items-start gap-2">
+                                <div className="flex-1 min-w-0">
+                                  <div
+                                    className="text-[11px] font-medium text-[var(--color-text-primary)] truncate"
+                                    title={app.path}
+                                  >
+                                    {appName(app.path)}
+                                  </div>
+                                  <div
+                                    className="text-[9px] font-mono text-[var(--color-text-muted)] truncate"
+                                    title={app.path}
+                                  >
+                                    {app.path}
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    removeProfileApp(profile.id, app.id);
+                                    void saveConfig();
+                                  }}
+                                  className="w-5 h-5 flex items-center justify-center rounded text-[13px] leading-none text-[var(--color-text-muted)] hover:text-[var(--color-danger)] hover:bg-red-500/10 transition-colors cursor-pointer"
+                                  title="Remove this app"
+                                >
+                                  ×
+                                </button>
+                              </div>
+
                               {app.monitorName &&
                                 monitors.length > 0 &&
                                 !monitors.some(
                                   (m) => m.name === app.monitorName,
                                 ) && (
-                                  <span
-                                    className="text-[10px] text-[var(--color-warning)]"
-                                    title="This screen is not connected right now; the app will use the main monitor"
-                                  >
-                                    ⚠ {app.monitorName} missing
-                                  </span>
+                                  <div className="text-[10px] text-[var(--color-warning)]">
+                                    ⚠ {app.monitorName} is not connected — the
+                                    main screen is used instead
+                                  </div>
                                 )}
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  removeProfileApp(profile.id, app.id);
-                                  void saveConfig();
-                                }}
-                                className="text-[11px] leading-none text-[var(--color-text-muted)] hover:text-[var(--color-danger)] transition-colors cursor-pointer"
-                                title="Remove this app"
-                              >
-                                ×
-                              </button>
+
+                              <div className="flex flex-wrap items-end gap-2">
+                                <Field label="Screen">
+                                  <select
+                                    value={
+                                      app.monitorName &&
+                                      monitors.some(
+                                        (m) => m.name === app.monitorName,
+                                      )
+                                        ? app.monitorName
+                                        : String(app.monitor ?? 0)
+                                    }
+                                    onChange={(event) => {
+                                      // Store the device name too: the index moves
+                                      // when screens are rearranged, the name does not.
+                                      const picked = monitors.find(
+                                        (m) => m.name === event.target.value,
+                                      );
+                                      changeApp(profile.id, app.id, {
+                                        monitor: picked?.index ?? 0,
+                                        monitorName: picked?.name,
+                                      });
+                                    }}
+                                    className={SELECT_CLASS}
+                                    title="Monitor this app opens on"
+                                  >
+                                    {monitors.length === 0 && (
+                                      <option value="0">Monitor 1</option>
+                                    )}
+                                    {monitors.map((monitor) => (
+                                      <option
+                                        key={monitor.name}
+                                        value={monitor.name}
+                                      >
+                                        Monitor {monitor.index + 1}
+                                        {monitor.primary ? " (main)" : ""} ·{" "}
+                                        {monitor.width}×{monitor.height}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </Field>
+
+                                <Field label="Layout">
+                                  <select
+                                    value={app.placement ?? "keep"}
+                                    onChange={(event) =>
+                                      changeApp(profile.id, app.id, {
+                                        placement: event.target
+                                          .value as NonNullable<
+                                          ProfileApp["placement"]
+                                        >,
+                                      })
+                                    }
+                                    className={SELECT_CLASS}
+                                    title="Where the window is placed"
+                                  >
+                                    {PLACEMENTS.map((option) => (
+                                      <option
+                                        key={option.value}
+                                        value={option.value}
+                                      >
+                                        {option.label}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </Field>
+
+                                <Field label="Start">
+                                  <div className="flex h-[26px] rounded-md overflow-hidden border border-[var(--color-border)]">
+                                    {LAUNCHES.map((option) => {
+                                      const picked =
+                                        (app.launch ?? "screen") ===
+                                        option.value;
+                                      return (
+                                        <button
+                                          key={option.value}
+                                          type="button"
+                                          onClick={() =>
+                                            changeApp(profile.id, app.id, {
+                                              launch: option.value,
+                                            })
+                                          }
+                                          className={`px-2 text-[10px] transition-colors cursor-pointer ${
+                                            picked
+                                              ? "bg-[var(--color-accent)]/20 text-[var(--color-accent)] font-medium"
+                                              : "bg-[var(--color-bg-card)] text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]"
+                                          }`}
+                                          title={
+                                            option.value === "minimized"
+                                              ? "Opens in the taskbar, out of the way"
+                                              : "Opens in front, on its screen"
+                                          }
+                                        >
+                                          {option.label}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                </Field>
+
+                                <Field label="When left">
+                                  <select
+                                    value={app.onExit ?? "keep"}
+                                    onChange={(event) =>
+                                      changeApp(profile.id, app.id, {
+                                        onExit: event.target
+                                          .value as NonNullable<
+                                          ProfileApp["onExit"]
+                                        >,
+                                      })
+                                    }
+                                    className={SELECT_CLASS}
+                                    title="What the deck does with this app when the profile is left (game closed, or another profile chosen)"
+                                  >
+                                    {EXITS.map((option) => (
+                                      <option
+                                        key={option.value}
+                                        value={option.value}
+                                      >
+                                        {option.label}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </Field>
+                              </div>
                             </div>
                           ))}
                           <div className="flex items-center gap-3 flex-wrap">

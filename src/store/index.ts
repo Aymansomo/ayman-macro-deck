@@ -194,6 +194,14 @@ interface AppStore {
   addPage: (profileId: string, name: string) => string;
   renamePage: (profileId: string, pageId: string, name: string) => void;
   deletePage: (profileId: string, pageId: string) => void;
+  /** Copies only the chosen keys of another profile's page into this page. */
+  copyPageButtons: (
+    targetProfileId: string,
+    targetPageId: string | null,
+    sourceProfileId: string,
+    sourcePageId: string | null,
+    buttonIds: string[],
+  ) => number;
   setButtonPhysicalKey: (buttonId: string, physicalKeyId: string) => boolean;
   setProfileLayout: (profileId: string, layout: KeyboardLayout) => void;
   createProfile: (name: string) => void;
@@ -371,6 +379,78 @@ export const useAppStore = create<AppStore>((set, get) => ({
         pages: (profile.pages ?? []).filter((page) => page.id !== pageId),
       })),
     })),
+
+  copyPageButtons: (
+    targetProfileId,
+    targetPageId,
+    sourceProfileId,
+    sourcePageId,
+    buttonIds,
+  ) => {
+    if (targetProfileId === sourceProfileId || buttonIds.length === 0) return 0;
+    const source = get().config.profiles.find(
+      (profile) => profile.id === sourceProfileId,
+    );
+    if (!source) return 0;
+    const sourceButtons = sourcePageId
+      ? (source.pages ?? []).find((page) => page.id === sourcePageId)?.buttons
+      : source.buttons;
+    if (!sourceButtons) return 0;
+
+    const picked = sourceButtons.filter((button) =>
+      buttonIds.includes(button.id),
+    );
+    if (picked.length === 0) return 0;
+
+    // New ids everywhere: a copied key must not collide with the original.
+    const copies: MacroButton[] = picked.map((button) => ({
+      ...structuredClone(button),
+      id: generateId(),
+      actions: button.actions.map((action) => ({
+        ...structuredClone(action),
+        id: generateId(),
+      })),
+      longPressActions: button.longPressActions?.map((action) => ({
+        ...structuredClone(action),
+        id: generateId(),
+      })),
+      alternateActions: button.alternateActions?.map((action) => ({
+        ...structuredClone(action),
+        id: generateId(),
+      })),
+    }));
+
+    set((state) => ({
+      config: withProfile(state.config, targetProfileId, (profile) => {
+        const scope = targetPageId
+          ? (profile.pages ?? []).find((page) => page.id === targetPageId)
+              ?.buttons ?? []
+          : profile.buttons;
+        // Only the picked keys change: each copy takes its own slot and the
+        // rest of the page stays as it was.
+        const merged = [...scope];
+        for (const copy of copies) {
+          const index = merged.findIndex((button) =>
+            copy.physicalKeyId
+              ? button.physicalKeyId === copy.physicalKeyId
+              : button.key === copy.key && !button.physicalKeyId,
+          );
+          if (index >= 0) merged[index] = copy;
+          else merged.push(copy);
+        }
+        return targetPageId
+          ? {
+              ...profile,
+              pages: (profile.pages ?? []).map((page) =>
+                page.id === targetPageId ? { ...page, buttons: merged } : page,
+              ),
+              updatedAt: Date.now(),
+            }
+          : { ...profile, buttons: merged, updatedAt: Date.now() };
+      }),
+    }));
+    return copies.length;
+  },
 
   ensureButtonForPhysicalKey: (profileId, physicalKeyId, pageId) => {
     const profile = get().config.profiles.find((p) => p.id === profileId);

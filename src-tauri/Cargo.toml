@@ -31,6 +31,9 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 urlencoding = "2"
 tiny_http = "0.12"
 rand = "0.8"
+# OBS control: its WebSocket server authenticates with SHA-256 + base64.
+sha2 = "0.10"
+base64 = "0.22"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = [

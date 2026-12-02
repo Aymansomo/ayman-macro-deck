@@ -54,6 +54,10 @@ export interface ProfileApp {
   /** Monitor device name, e.g. `DISPLAY2`: what survives rearranging screens. */
   monitorName?: string;
   placement?: ProfilePlacement;
+  /** What happens to this app when the profile is left: keep, minimize or close. */
+  onExit?: "keep" | "minimize" | "close";
+  /** How the app is shown when the profile starts it (or it is already open). */
+  launch?: "screen" | "minimized";
 }
 
 export interface Profile {
