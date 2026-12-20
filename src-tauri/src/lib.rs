@@ -23,6 +23,7 @@ mod models;
 mod downloads;
 mod notifications;
 mod obs;
+mod popup;
 mod profiles;
 mod server;
 mod shortcut;
@@ -139,6 +140,9 @@ fn execute_action(
         actions::Outcome::OpenPage(page) => {
             core.open_page(page);
         }
+        actions::Outcome::ShowPopup(game) => {
+            popup::show_random(core.app(), game, "Good luck!", popup::RANDOM_SECS)?;
+        }
         actions::Outcome::Done(_) => {}
     }
 
@@ -146,6 +150,26 @@ fn execute_action(
     core.emit_state(&keyboard.status());
     logging::info(format!("execute_action {}: {}", action_type, outcome.message()));
     Ok(outcome.message())
+}
+
+/// The card the monitor popup should show (called by the popup window).
+#[tauri::command]
+fn monitor_popup_info() -> popup::PopupPayload {
+    popup::current()
+}
+
+/// Installed Steam games, for the Random Game "Add from Steam" picker.
+#[tauri::command]
+fn list_steam_games(core: tauri::State<'_, Arc<AppCore>>) -> Vec<actions::SteamGame> {
+    let configured = core
+        .settings()
+        .extra
+        .get("steam")
+        .and_then(|steam| steam.get("steamExecutable"))
+        .and_then(|value| value.as_str())
+        .unwrap_or("")
+        .to_string();
+    actions::installed_steam_games(&configured)
 }
 
 /// Cancels a pending Shut Down / Restart confirmation (the banner's Cancel
@@ -1599,6 +1623,8 @@ pub fn run() {
             strip_show,
             strip_hide,
             strip_is_open,
+            monitor_popup_info,
+            list_steam_games,
             get_gaming_mode,
             set_gaming_mode,
             get_keyboard_connected,

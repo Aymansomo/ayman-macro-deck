@@ -147,6 +147,7 @@ function createDefaultConfig(): AppConfig {
         stripWindow: false,
         stripMonitor: 0,
         stripWidth: 352,
+        actionPopup: true,
       },
       keyboard: {
         ahkExecutablePath: "",
@@ -226,10 +227,12 @@ interface AppStore {
   removeSteamAccount: (account: string) => void;
   setGamingMode: (on: boolean) => void;
   setAutoSwitchProfiles: (enabled: boolean) => void;
+  setAutoSwitchBackProfile: (profileId: string) => void;
   setWindowsNotifications: (enabled: boolean) => void;
   setStripWindow: (enabled: boolean) => void;
   setStripMonitor: (monitor: number) => void;
   setStripWidth: (width: number) => void;
+  setActionPopup: (enabled: boolean) => void;
   setKeyboardConnected: (connected: boolean) => void;
   loadConfig: (config: AppConfig) => void;
   saveConfig: () => Promise<void>;
@@ -814,6 +817,32 @@ export const useAppStore = create<AppStore>((set, get) => ({
           general: {
             ...state.config.settings.general,
             autoSwitchProfiles: enabled,
+          },
+        },
+      },
+    })),
+  setAutoSwitchBackProfile: (profileId) =>
+    set((state) => ({
+      config: {
+        ...state.config,
+        settings: {
+          ...state.config.settings,
+          general: {
+            ...state.config.settings.general,
+            autoSwitchBackProfileId: profileId || undefined,
+          },
+        },
+      },
+    })),
+  setActionPopup: (enabled) =>
+    set((state) => ({
+      config: {
+        ...state.config,
+        settings: {
+          ...state.config.settings,
+          general: {
+            ...state.config.settings.general,
+            actionPopup: enabled,
           },
         },
       },

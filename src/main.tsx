@@ -3,20 +3,29 @@ import ReactDOM from "react-dom/client";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import App from "./App";
 import { StripApp } from "./StripApp";
+import { MonitorPopup } from "./MonitorPopup";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import "./index.css";
 
-// The monitor strip is the same bundle in a second window; its label is the
-// only thing that decides which root to mount.
-let isStrip = false;
+// The monitor strip and the monitor popup are the same bundle in extra
+// windows; the window label is the only thing that decides which root to mount.
+let windowLabel = "";
 try {
-  isStrip = getCurrentWebviewWindow().label === "stats-strip";
+  windowLabel = getCurrentWebviewWindow().label;
 } catch {
-  isStrip = false;
+  windowLabel = "";
 }
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
-    <ErrorBoundary>{isStrip ? <StripApp /> : <App />}</ErrorBoundary>
+    <ErrorBoundary>
+      {windowLabel === "stats-strip" ? (
+        <StripApp />
+      ) : windowLabel === "monitor-popup" ? (
+        <MonitorPopup />
+      ) : (
+        <App />
+      )}
+    </ErrorBoundary>
   </React.StrictMode>,
 );

@@ -94,6 +94,23 @@ export const ACTION_REGISTRY: ActionDefinition[] = [
     ],
   },
   {
+    type: "random_game",
+    name: "Random Game",
+    description:
+      "Pick one game from your list at random — launch it, show its name on the monitor, or hold to reroll before launch",
+    icon: "🎲",
+    paramSchema: [
+      {
+        key: "mode",
+        label: "When pressed",
+        type: "select",
+        options: ["launch", "popup", "reroll"],
+        defaultValue: "launch",
+      },
+      { key: "games", label: "Games to pick from", type: "gamelist" },
+    ],
+  },
+  {
     type: "change_audio_device",
     name: "Change Audio Device",
     description: "Switch default audio output device",

@@ -410,6 +410,21 @@ impl AppCore {
             .unwrap_or(true)
     }
 
+    /// Profile the deck returns to when a linked app closes, chosen in Settings.
+    /// `None` keeps the default: the profile that was active before the switch.
+    pub fn auto_switch_back_profile(&self) -> Option<String> {
+        self.config
+            .read()
+            .expect("config lock poisoned")
+            .settings
+            .extra
+            .get("general")
+            .and_then(|general| general.get("autoSwitchBackProfileId"))
+            .and_then(|value| value.as_str())
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty())
+    }
+
     /// True when at least one profile is linked to an app. Read without cloning
     /// the config so the foreground watcher can check it on every tick.
     pub fn has_linked_profiles(&self) -> bool {

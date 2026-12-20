@@ -199,6 +199,30 @@ export function ActionEditor({
                   className="w-16 px-1.5 py-0.5 rounded-md bg-[var(--color-bg-primary)] border border-[var(--color-border)] text-[10px] text-[var(--color-text-primary)] outline-none focus:border-[var(--color-accent)]"
                 />
                 <span className="text-[10px] text-[var(--color-text-muted)]">ms</span>
+                <span className="ml-auto flex items-center gap-1.5">
+                  <span className="text-[10px] text-[var(--color-text-muted)]">
+                    Popup
+                  </span>
+                  <button
+                    type="button"
+                    title="Show the on-screen popup when this action runs"
+                    onClick={() =>
+                      patchAction(action.id, {
+                        params: {
+                          ...action.params,
+                          showPopup: action.params.showPopup === false,
+                        },
+                      })
+                    }
+                    className={`px-2 py-0.5 rounded-md border text-[10px] font-medium transition-colors cursor-pointer ${
+                      action.params.showPopup === false
+                        ? "bg-[var(--color-bg-card)] border-[var(--color-border)] text-[var(--color-text-muted)]"
+                        : "bg-[var(--color-success)]/15 border-[var(--color-success)]/30 text-[var(--color-success)]"
+                    }`}
+                  >
+                    {action.params.showPopup === false ? "OFF" : "ON"}
+                  </button>
+                </span>
               </div>
             </div>
           );
@@ -579,6 +603,304 @@ function MediaAppField({
   );
 }
 
+interface GameEntry {
+  name: string;
+  path: string;
+}
+
+interface SteamGame {
+  appId: string;
+  name: string;
+}
+
+function parseGames(value: string): GameEntry[] {
+  try {
+    const parsed = JSON.parse(value || "[]");
+    if (!Array.isArray(parsed)) return [];
+    return parsed.map((item) =>
+      typeof item === "string"
+        ? { name: "", path: item }
+        : { name: String(item?.name ?? ""), path: String(item?.path ?? "") },
+    );
+  } catch {
+    return [];
+  }
+}
+
+function gameNameFromPath(path: string): string {
+  const steam = path.match(/steam:\/\/rungameid\/(\d+)/i);
+  if (steam) return `Steam game ${steam[1]}`;
+  const leaf = path.split(/[\\/]/).pop() ?? path;
+  return leaf.replace(/\.[^.]+$/, "") || path;
+}
+
+/**
+ * The list of games a Random Game action chooses from. The list is saved as
+ * JSON text, so every other action parameter stays a plain string.
+ */
+function GameListField({
+  label,
+  value,
+  onChange,
+}: {
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+}) {
+  const games = parseGames(value);
+  const commit = (next: GameEntry[]) => onChange(JSON.stringify(next));
+  const patch = (index: number, changes: Partial<GameEntry>) =>
+    commit(games.map((game, i) => (i === index ? { ...game, ...changes } : game)));
+
+  const isAdded = (appId: string) => {
+    const steamPath = `steam://rungameid/${appId}`.toLowerCase();
+    return games.some(
+      (game) => game.path.trim().toLowerCase() === steamPath,
+    );
+  };
+
+  const [steamOpen, setSteamOpen] = useState(false);
+  const [steamGames, setSteamGames] = useState<SteamGame[]>([]);
+  const [steamLoading, setSteamLoading] = useState(false);
+  const [steamError, setSteamError] = useState("");
+  const [steamQuery, setSteamQuery] = useState("");
+  const [steamSelected, setSteamSelected] = useState<string[]>([]);
+
+  const addGames = async () => {
+    try {
+      const selected = await open({
+        multiple: true,
+        filters: [
+          { name: "Games", extensions: ["exe", "lnk", "bat", "cmd", "url"] },
+          { name: "All files", extensions: ["*"] },
+        ],
+      });
+      const paths = Array.isArray(selected)
+        ? selected
+        : typeof selected === "string"
+          ? [selected]
+          : [];
+      if (paths.length === 0) return;
+      commit([
+        ...games,
+        ...paths.map((path) => ({ name: gameNameFromPath(path), path })),
+      ]);
+    } catch {
+      // cancelled — the dialog returned nothing
+    }
+  };
+
+  const toggleSteamPicker = async () => {
+    if (steamOpen) {
+      setSteamOpen(false);
+      return;
+    }
+    setSteamOpen(true);
+    setSteamQuery("");
+    setSteamSelected([]);
+    setSteamError("");
+    setSteamLoading(true);
+    try {
+      const list = await invoke<SteamGame[]>("list_steam_games");
+      setSteamGames(list);
+      if (list.length === 0) {
+        setSteamError(
+          "No installed Steam games found. Check the Steam path in Settings → Steam accounts.",
+        );
+      }
+    } catch (error) {
+      setSteamGames([]);
+      setSteamError(String(error));
+    } finally {
+      setSteamLoading(false);
+    }
+  };
+
+  const toggleSteamGame = (appId: string) =>
+    setSteamSelected((current) =>
+      current.includes(appId)
+        ? current.filter((id) => id !== appId)
+        : [...current, appId],
+    );
+
+  const selectedAvailable = steamSelected.filter((appId) => !isAdded(appId));
+
+  const addSelectedSteam = () => {
+    const picked = steamGames.filter(
+      (game) => selectedAvailable.includes(game.appId) && !isAdded(game.appId),
+    );
+    if (picked.length === 0) return;
+    commit([
+      ...games,
+      ...picked.map((game) => ({
+        name: game.name,
+        path: `steam://rungameid/${game.appId}`,
+      })),
+    ]);
+    setSteamSelected([]);
+    setSteamOpen(false);
+    setSteamQuery("");
+  };
+
+  const steamNeedle = steamQuery.trim().toLowerCase();
+  const shownSteamGames = steamGames.filter(
+    (game) => !steamNeedle || game.name.toLowerCase().includes(steamNeedle),
+  );
+
+  return (
+    <div>
+      <label className="text-[10px] text-[var(--color-text-muted)] mb-1 block">
+        {label}
+      </label>
+      <div className="space-y-1.5">
+        {games.map((game, index) => (
+          <div
+            key={index}
+            className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg-primary)] p-1.5 space-y-1.5"
+          >
+            <div className="flex items-center gap-1.5">
+              <span className="w-5 h-5 shrink-0 rounded-full bg-[var(--color-accent)]/15 border border-[var(--color-accent)]/30 text-[var(--color-accent)] text-[10px] font-semibold flex items-center justify-center">
+                {index + 1}
+              </span>
+              <input
+                type="text"
+                value={game.name}
+                onChange={(event) =>
+                  patch(index, { name: event.target.value })
+                }
+                placeholder="Game name"
+                className="flex-1 min-w-0 px-2 py-1 rounded-md bg-[var(--color-bg-card)] border border-[var(--color-border)] text-[11px] text-[var(--color-text-primary)] placeholder:text-[var(--color-text-muted)] outline-none focus:border-[var(--color-accent)] transition-colors"
+              />
+              <IconButton
+                label="Remove game"
+                danger
+                onClick={() => commit(games.filter((_, i) => i !== index))}
+              >
+                ✕
+              </IconButton>
+            </div>
+            <input
+              type="text"
+              value={game.path}
+              onChange={(event) =>
+                patch(index, { path: event.target.value })
+              }
+              placeholder="C:\\Games\\game.lnk  or  steam://rungameid/123456"
+              className="w-full px-2 py-1 rounded-md bg-[var(--color-bg-card)] border border-[var(--color-border)] text-[10px] font-mono text-[var(--color-text-primary)] placeholder:text-[var(--color-text-muted)] outline-none focus:border-[var(--color-accent)] transition-colors"
+            />
+          </div>
+        ))}
+      </div>
+      {games.length === 0 && (
+        <p className="text-[10px] text-[var(--color-text-muted)] py-1">
+          No games yet. Add the games you want to pick from.
+        </p>
+      )}
+      <div className="mt-1.5 grid grid-cols-2 gap-1.5">
+        <button
+          type="button"
+          onClick={() => void addGames()}
+          className="flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-medium bg-[var(--color-accent)]/15 border border-[var(--color-accent)]/40 text-[var(--color-accent)] hover:bg-[var(--color-accent)]/25 transition-colors cursor-pointer"
+        >
+          <span className="text-sm leading-none">＋</span>
+          Add game…
+        </button>
+        <button
+          type="button"
+          onClick={() => void toggleSteamPicker()}
+          className={`flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-medium border transition-colors cursor-pointer ${
+            steamOpen
+              ? "bg-[var(--color-accent)]/20 border-[var(--color-accent)]/60 text-[var(--color-accent)]"
+              : "bg-[var(--color-bg-primary)] border-[var(--color-border)] text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] hover:border-[var(--color-border-hover)]"
+          }`}
+        >
+          <span className="text-sm leading-none">🎮</span>
+          {steamOpen ? "Close list" : "Add from Steam…"}
+        </button>
+      </div>
+      {steamOpen && (
+        <div className="mt-1.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-bg-primary)] p-2 space-y-1.5">
+          <input
+            autoFocus
+            value={steamQuery}
+            onChange={(event) => setSteamQuery(event.target.value)}
+            placeholder="Search your Steam games…"
+            className="w-full px-2 py-1 rounded-md bg-[var(--color-bg-card)] border border-[var(--color-border)] text-[11px] text-[var(--color-text-primary)] placeholder:text-[var(--color-text-muted)] outline-none focus:border-[var(--color-accent)]"
+          />
+          {steamLoading && (
+            <p className="px-1 py-1.5 text-[10px] text-[var(--color-text-muted)]">
+              Reading your Steam library…
+            </p>
+          )}
+          {!steamLoading && steamError && (
+            <p className="px-1 py-1.5 text-[10px] text-[var(--color-warning)] leading-relaxed">
+              {steamError}
+            </p>
+          )}
+          {!steamLoading && !steamError && shownSteamGames.length === 0 && (
+            <p className="px-1 py-1.5 text-[10px] text-[var(--color-text-muted)]">
+              No Steam game matches “{steamQuery}”.
+            </p>
+          )}
+          {!steamLoading && shownSteamGames.length > 0 && (
+            <div className="max-h-48 overflow-y-auto space-y-0.5">
+              {shownSteamGames.map((game) => {
+                const added = isAdded(game.appId);
+                const picked = steamSelected.includes(game.appId);
+                return (
+                  <button
+                    key={game.appId}
+                    type="button"
+                    disabled={added}
+                    onClick={() => toggleSteamGame(game.appId)}
+                    className={`w-full flex items-center gap-2 text-left px-2 py-1 rounded-md text-[11px] transition-colors ${
+                      added
+                        ? "text-[var(--color-text-muted)] cursor-default"
+                        : picked
+                          ? "bg-[var(--color-accent)]/20 text-[var(--color-accent)] cursor-pointer"
+                          : "text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-card)] hover:text-[var(--color-text-primary)] cursor-pointer"
+                    }`}
+                  >
+                    <span
+                      className={`w-4 h-4 shrink-0 rounded border flex items-center justify-center text-[9px] ${
+                        added || picked
+                          ? "bg-[var(--color-accent)]/30 border-[var(--color-accent)]/60 text-[var(--color-accent)]"
+                          : "border-[var(--color-border)]"
+                      }`}
+                    >
+                      {added || picked ? "✓" : ""}
+                    </span>
+                    <span className="flex-1 min-w-0 truncate">{game.name}</span>
+                    {added && (
+                      <span className="text-[9px] uppercase tracking-wider text-[var(--color-text-muted)]">
+                        Added
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+          <button
+            type="button"
+            disabled={selectedAvailable.length === 0}
+            onClick={addSelectedSteam}
+            className="w-full px-2.5 py-1.5 rounded-lg text-[11px] font-medium bg-[var(--color-accent)]/15 border border-[var(--color-accent)]/40 text-[var(--color-accent)] hover:bg-[var(--color-accent)]/25 transition-colors cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
+          >
+            Add selected
+            {selectedAvailable.length > 0 ? ` (${selectedAvailable.length})` : ""}
+          </button>
+        </div>
+      )}
+      <p className="text-[10px] text-[var(--color-text-muted)] mt-1">
+        Pick shortcuts (.lnk), .exe files, or Steam games from your installed
+        library. With two or more games, a pick never repeats the same game
+        twice in a row.
+      </p>
+    </div>
+  );
+}
+
 function ParamInput({
   field,
   def,
@@ -628,6 +950,64 @@ function ParamInput({
       cancelled = true;
     };
   }, [def, field.key]);
+
+  if (def.type === "random_game" && field.key === "mode") {
+    const raw = String(value);
+    const mode = raw === "popup" ? "popup" : raw === "reroll" ? "reroll" : "launch";
+    const optionClass = (active: boolean) =>
+      `flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-[11px] font-medium transition-colors cursor-pointer ${
+        active
+          ? "bg-[var(--color-accent)]/20 border-[var(--color-accent)]/60 text-[var(--color-accent)]"
+          : "bg-[var(--color-bg-primary)] border-[var(--color-border)] text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] hover:border-[var(--color-border-hover)]"
+      }`;
+    return (
+      <div>
+        <label className="text-[10px] text-[var(--color-text-muted)] mb-1 block">
+          {field.label}
+        </label>
+        <div className="grid grid-cols-2 gap-1.5">
+          <button
+            type="button"
+            onClick={() => onChange("launch")}
+            className={optionClass(mode === "launch")}
+          >
+            🎮 Launch game
+          </button>
+          <button
+            type="button"
+            onClick={() => onChange("popup")}
+            className={optionClass(mode === "popup")}
+          >
+            🖥️ Popup only
+          </button>
+          <button
+            type="button"
+            onClick={() => onChange("reroll")}
+            className={`${optionClass(mode === "reroll")} col-span-2`}
+          >
+            🎰 Hold to reroll &amp; launch
+          </button>
+        </div>
+        <p className="text-[10px] text-[var(--color-text-muted)] mt-1">
+          {mode === "popup"
+            ? "Picks a game and shows its name on the monitor for 4 seconds. It does not start the game."
+            : mode === "reroll"
+              ? "Hold the key: the name changes on the monitor. Release the key to launch the game shown. A quick tap picks one game and launches it."
+              : "Picks a game and starts it. Its name shows on the monitor while it opens."}
+        </p>
+      </div>
+    );
+  }
+
+  if (field.type === "gamelist") {
+    return (
+      <GameListField
+        label={field.label}
+        value={String(value)}
+        onChange={onChange}
+      />
+    );
+  }
 
   if (field.type === "keycapture") {
     return <ShortcutRecorder value={String(value)} onChange={onChange} />;

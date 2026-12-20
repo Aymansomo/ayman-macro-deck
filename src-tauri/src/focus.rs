@@ -146,8 +146,12 @@ fn revert(
     previous_profile: Option<String>,
 ) {
     let config = core.config();
-    let fallback = previous_profile
-        .filter(|id| config.profile(id).is_some())
+    // A profile chosen in Settings wins over the previous one.
+    let chosen = core
+        .auto_switch_back_profile()
+        .and_then(|id| config.profile(&id).map(|profile| profile.id.clone()));
+    let fallback = chosen
+        .or_else(|| previous_profile.filter(|id| config.profile(id).is_some()))
         .or_else(|| {
             config
                 .profile_by_name("Normal")

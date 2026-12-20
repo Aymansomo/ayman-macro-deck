@@ -571,10 +571,21 @@ function AppSection({ version }: { version: string }) {
     (s) => s.config.settings.general.autoSwitchProfiles !== false,
   );
   const setAutoSwitchProfiles = useAppStore((s) => s.setAutoSwitchProfiles);
+  const autoSwitchBackProfileId = useAppStore(
+    (s) => s.config.settings.general.autoSwitchBackProfileId ?? "",
+  );
+  const setAutoSwitchBackProfile = useAppStore(
+    (s) => s.setAutoSwitchBackProfile,
+  );
+  const profiles = useAppStore((s) => s.config.profiles);
   const windowsNotifications = useAppStore(
     (s) => s.config.settings.general.windowsNotifications === true,
   );
   const setWindowsNotifications = useAppStore((s) => s.setWindowsNotifications);
+  const actionPopup = useAppStore(
+    (s) => s.config.settings.general.actionPopup !== false,
+  );
+  const setActionPopup = useAppStore((s) => s.setActionPopup);
   const stripWindow = useAppStore(
     (s) => s.config.settings.general.stripWindow === true,
   );
@@ -742,6 +753,36 @@ function AppSection({ version }: { version: string }) {
         </div>
       </SectionCard>
 
+      <SectionCard title="On-screen popup">
+        <div className="settings-row">
+          <div>
+            <div className="settings-row-title">
+              Show action results on the monitor
+            </div>
+            <div className="settings-hint">
+              Press Mute, Microphone, Headset/Speakers, GAME MODE, a profile
+              switch, music keys, OBS or Screenshot and a small card appears in
+              the middle of the main monitor. It stays on top, lets clicks pass
+              through and hides itself after 2 seconds. Random Game shows its
+              game name here too.
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActionPopup(!actionPopup)}
+            className={`ui-btn ${actionPopup ? "ui-btn-ghost" : "ui-btn-primary"}`}
+            title={
+              actionPopup
+                ? "Stop showing action results on the monitor"
+                : "Show action results on the monitor"
+            }
+          >
+            <Icon name="power" size={14} />
+            {actionPopup ? "Turn off" : "Turn on"}
+          </button>
+        </div>
+      </SectionCard>
+
       <SectionCard title="Monitor strip">
         <div className="settings-row">
           <div>
@@ -853,6 +894,28 @@ function AppSection({ version }: { version: string }) {
             <Icon name="power" size={14} />
             {autoSwitchProfiles ? "Turn off" : "Turn on"}
           </button>
+        </div>
+        <div className="settings-row">
+          <div>
+            <div className="settings-row-title">Go back to when the app closes</div>
+            <div className="settings-hint">
+              Choose the profile the deck returns to after a linked app is
+              closed. "Previous profile" returns to the profile you had before
+              the app opened.
+            </div>
+          </div>
+          <select
+            value={autoSwitchBackProfileId}
+            onChange={(event) => setAutoSwitchBackProfile(event.target.value)}
+            className="px-2 py-1.5 rounded-md bg-[var(--color-bg-primary)] border border-[var(--color-border)] text-[11px] text-[var(--color-text-primary)] outline-none focus:border-[var(--color-accent)] transition-colors cursor-pointer"
+          >
+            <option value="">Previous profile</option>
+            {profiles.map((profile) => (
+              <option key={profile.id} value={profile.id}>
+                {profile.name}
+              </option>
+            ))}
+          </select>
         </div>
         <div className="settings-row">
           <span>Status</span>

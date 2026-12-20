@@ -90,6 +90,8 @@ export interface AppSettings {
     notifications: boolean;
     /** Switch profile automatically when a linked app is in the foreground. */
     autoSwitchProfiles?: boolean;
+    /** Profile to return to when the app closes (empty = previous profile). */
+    autoSwitchBackProfileId?: string;
     /** Read the recent Windows notifications for the Stats view (opt-in). */
     windowsNotifications?: boolean;
     /** Borderless stats strip window on a monitor. */
@@ -98,6 +100,8 @@ export interface AppSettings {
     stripMonitor?: number;
     /** Strip width in pixels. */
     stripWidth?: number;
+    /** Show a small result card on the monitor for key actions (on by default). */
+    actionPopup?: boolean;
   };
   keyboard: {
     ahkExecutablePath: string;
@@ -148,7 +152,8 @@ export interface ParamField {
     | "path"
     | "boolean"
     | "keycapture"
-    | "audiofile";
+    | "audiofile"
+    | "gamelist";
   options?: string[];
   placeholder?: string;
   defaultValue?: string | number | boolean;

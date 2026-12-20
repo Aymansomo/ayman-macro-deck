@@ -7,12 +7,13 @@
 use std::collections::HashMap;
 use std::fs;
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rand::Rng;
 use serde::Serialize;
 use serde_json::Value;
 use tauri::Emitter;
@@ -36,6 +37,7 @@ pub const ACTION_TYPES: &[&str] = &[
     "switch_steam_account",
     "launch_steam_game",
     "launch_epic_game",
+    "random_game",
     "change_audio_device",
     "run_command",
     "run_ahk_script",
@@ -163,6 +165,7 @@ fn required_params(action_type: &str) -> &'static [&'static str] {
         "switch_steam_account" => &["account"],
         "launch_steam_game" => &["appId"],
         "launch_epic_game" => &["uri"],
+        "random_game" => &["games"],
         "change_audio_device" => &["device"],
         "run_command" => &["command"],
         "run_ahk_script" => &["scriptPath"],
@@ -210,6 +213,17 @@ pub fn validate(action_type: &str, params: &Value) -> Result<(), String> {
         }
     }
 
+    if action_type == "random_game" {
+        let games = params
+            .as_object()
+            .and_then(|object| object.get("games"))
+            .map(parse_game_list)
+            .unwrap_or_default();
+        if games.is_empty() {
+            return Err("Random Game: add at least one game to the list".to_string());
+        }
+    }
+
     let required = required_params(action_type);
     if required.is_empty() {
         return Ok(());
@@ -247,6 +261,9 @@ pub enum Outcome {
     SwitchProfile(String),
     /// Opens a deck page (folder); empty or `root` returns to the main page.
     OpenPage(String),
+    /// Shows the Random Game popup on the monitor with this game name; the game
+    /// is not launched.
+    ShowPopup(String),
 }
 
 impl Outcome {
@@ -256,6 +273,7 @@ impl Outcome {
             Outcome::ToggleGaming => "Toggled gaming mode".to_string(),
             Outcome::SwitchProfile(profile) => format!("Switched to {} profile", profile),
             Outcome::OpenPage(page) => format!("Opened page: {}", page),
+            Outcome::ShowPopup(game) => format!("Picked: {}", game),
         }
     }
 }
@@ -346,6 +364,29 @@ pub fn execute(action_type: &str, params: &Value) -> Result<Outcome, String> {
             let uri = params["uri"].as_str().ok_or("missing 'uri' parameter")?;
             open::that(uri).map_err(|e| e.to_string())?;
             Ok(Outcome::Done("Launched Epic game".to_string()))
+        }
+
+        "random_game" => {
+            let games = params
+                .get("games")
+                .map(parse_game_list)
+                .unwrap_or_default();
+            let chosen = pick_random_game(&games)
+                .ok_or("add at least one game to the list")?;
+            let mode = params
+                .get("mode")
+                .and_then(|value| value.as_str())
+                .unwrap_or("launch")
+                .trim()
+                .to_ascii_lowercase();
+            if mode == "popup" || mode == "reroll" {
+                return Ok(Outcome::ShowPopup(chosen.name.clone()));
+            }
+            open_path(&chosen.path)?;
+            Ok(Outcome::Done(format!(
+                "Launched random game: {}",
+                chosen.name
+            )))
         }
 
         "change_audio_device" => {
@@ -857,6 +898,162 @@ Write-Output $path
     Ok(path)
 }
 
+/// One game of a Random Game action.
+#[derive(Clone, Debug)]
+pub struct GameEntry {
+    pub name: String,
+    pub path: String,
+}
+
+/// The path of the game picked last, so two presses in a row do not open the
+/// same game when the list has more than one.
+static LAST_RANDOM_GAME: Mutex<Option<String>> = Mutex::new(None);
+
+fn game_name_from_path(path: &str) -> String {
+    if let Some(id) = path
+        .strip_prefix("steam://rungameid/")
+        .or_else(|| path.strip_prefix("STEAM://rungameid/"))
+    {
+        let id: String = id.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !id.is_empty() {
+            return format!("Steam game {}", id);
+        }
+    }
+    Path::new(path)
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().trim().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| path.to_string())
+}
+
+/// Reads the game list of a `random_game` action. The editor saves a JSON text
+/// like `[{"name":"Fortnite","path":"C:\\...\\Fortnite.lnk"}]`, but a plain
+/// JSON array of strings is accepted too.
+fn parse_game_list(value: &Value) -> Vec<GameEntry> {
+    let items: Vec<Value> = match value {
+        Value::String(text) => serde_json::from_str::<Value>(text.trim())
+            .ok()
+            .and_then(|parsed| match parsed {
+                Value::Array(items) => Some(items),
+                _ => None,
+            })
+            .unwrap_or_default(),
+        Value::Array(items) => items.clone(),
+        _ => Vec::new(),
+    };
+
+    items
+        .into_iter()
+        .filter_map(|item| {
+            let (name, path) = match item {
+                Value::String(path) => (String::new(), path),
+                Value::Object(map) => (
+                    map.get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    map.get("path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                ),
+                _ => return None,
+            };
+            let path = path.trim().to_string();
+            if path.is_empty() {
+                return None;
+            }
+            let name = name.trim().to_string();
+            let name = if name.is_empty() {
+                game_name_from_path(&path)
+            } else {
+                name
+            };
+            Some(GameEntry { name, path })
+        })
+        .collect()
+}
+
+/// Picks one game at random, avoiding the one picked last when it can.
+fn pick_random_game(games: &[GameEntry]) -> Option<&GameEntry> {
+    if games.is_empty() {
+        return None;
+    }
+    let last = LAST_RANDOM_GAME.lock().ok().and_then(|last| last.clone());
+    let mut pool: Vec<usize> = (0..games.len())
+        .filter(|&index| games.len() == 1 || Some(&games[index].path) != last.as_ref())
+        .collect();
+    if pool.is_empty() {
+        pool = (0..games.len()).collect();
+    }
+    let choice = pool[rand::thread_rng().gen_range(0..pool.len())];
+    if let Ok(mut last) = LAST_RANDOM_GAME.lock() {
+        *last = Some(games[choice].path.clone());
+    }
+    Some(&games[choice])
+}
+
+/// How a Random Game action behaves when its key is pressed: `launch` (the
+/// default), `popup` (show the name only) or `reroll` (hold to change the name,
+/// release to launch the game shown).
+pub fn random_game_mode(action: &ButtonAction) -> String {
+    action
+        .params
+        .get("mode")
+        .and_then(|value| value.as_str())
+        .unwrap_or("launch")
+        .trim()
+        .to_ascii_lowercase()
+}
+
+/// The editor's "Show popup" switch for one action. On when not set, so old
+/// buttons keep showing popups.
+pub fn action_show_popup(action: &ButtonAction) -> bool {
+    action
+        .params
+        .get("showPopup")
+        .and_then(|value| value.as_bool())
+        .unwrap_or(true)
+}
+
+/// The Random Game action that rerolls while its key is held, if this action
+/// set contains one.
+pub fn reroll_action(actions: &[ButtonAction]) -> Option<ButtonAction> {
+    actions
+        .iter()
+        .find(|action| action.action_type == "random_game" && random_game_mode(action) == "reroll")
+        .cloned()
+}
+
+/// The games a `random_game` action picks from, after settings enrichment.
+pub fn reroll_games(settings: &Settings, action: &ButtonAction) -> Vec<GameEntry> {
+    let params = enrich_params(settings, action);
+    params
+        .get("games")
+        .map(parse_game_list)
+        .unwrap_or_default()
+}
+
+/// Picks the next game for a held reroll key.
+pub fn next_reroll_game(games: &[GameEntry]) -> Option<GameEntry> {
+    pick_random_game(games).cloned()
+}
+
+/// Turns a reroll action into a normal launch of the game shown at release, so
+/// the release goes through the same launch path as a normal Random Game press.
+pub fn reroll_launch_action(action: &ButtonAction, chosen: &GameEntry) -> ButtonAction {
+    let mut launch = action.clone();
+    launch
+        .params
+        .insert("mode".into(), Value::String("launch".into()));
+    let list = serde_json::json!([{ "name": chosen.name, "path": chosen.path }]);
+    launch
+        .params
+        .insert("games".into(), Value::String(list.to_string()));
+    launch.delay_after = None;
+    launch
+}
+
 fn open_path(path: &str) -> Result<(), String> {
     // Configs use `explorer.exe shell:AppsFolder\...` for UWP apps, which has to
     // be passed as a command with an argument rather than to ShellExecute.
@@ -950,6 +1147,116 @@ fn wait_for_steam_account(account: &str, steam_executable: &str, timeout_secs: u
         thread::sleep(Duration::from_secs(1));
     }
     Err(format!("Steam account switch timed out: {}", account))
+}
+
+/// One installed Steam game, read from an `appmanifest_*.acf` file.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SteamGame {
+    pub app_id: String,
+    pub name: String,
+}
+
+/// Steam tools that have an appmanifest but are not games.
+fn is_steam_tool(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("proton")
+        || lower.contains("redistributable")
+        || lower.contains("steamworks shared")
+        || lower.contains("steam linux runtime")
+        || lower.contains("steamvr")
+}
+
+fn scan_steam_apps(steamapps: &Path, games: &mut Vec<SteamGame>) {
+    let Ok(entries) = fs::read_dir(steamapps) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_manifest = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(|name| {
+                let lower = name.to_ascii_lowercase();
+                lower.starts_with("appmanifest_") && lower.ends_with(".acf")
+            })
+            .unwrap_or(false);
+        if !is_manifest {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let app_id = crate::downloads::parse_acf(&text, "appid")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let name = crate::downloads::parse_acf(&text, "name")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if app_id.is_empty()
+            || !app_id.chars().all(|c| c.is_ascii_digit())
+            || name.is_empty()
+            || is_steam_tool(&name)
+        {
+            continue;
+        }
+        games.push(SteamGame { app_id, name });
+    }
+}
+
+fn steam_dir_from_registry() -> Option<PathBuf> {
+    let output = StdCommand::new("reg")
+        .args(["query", r"HKCU\Software\Valve\Steam", "/v", "SteamPath"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in text.lines() {
+        if let Some((_, value)) = line.split_once("REG_SZ") {
+            let value = value.trim();
+            if !value.is_empty() {
+                return Some(PathBuf::from(value.replace('/', "\\")));
+            }
+        }
+    }
+    None
+}
+
+/// Every installed Steam game, read from each Steam library's appmanifest files.
+/// The configured Steam path is tried first, then the usual folders and the
+/// Windows registry.
+pub fn installed_steam_games(configured_executable: &str) -> Vec<SteamGame> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut push = |path: PathBuf| {
+        if path.exists() && !roots.iter().any(|root| root == &path) {
+            roots.push(path);
+        }
+    };
+    let configured = configured_executable.trim();
+    if !configured.is_empty() {
+        if let Some(dir) = Path::new(configured).parent() {
+            push(dir.to_path_buf());
+        }
+    }
+    for root in crate::downloads::steam_roots() {
+        push(root);
+    }
+    if let Some(dir) = steam_dir_from_registry() {
+        push(dir);
+    }
+
+    let mut games = Vec::new();
+    for root in roots {
+        for library in crate::downloads::steam_libraries(&root) {
+            scan_steam_apps(&library.join("steamapps"), &mut games);
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    games.retain(|game| seen.insert(game.app_id.clone()));
+    games.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    games
 }
 
 /// Fills parameters the editor leaves implicit (paths and shortcuts that live in
@@ -1084,6 +1391,103 @@ pub fn run_actions(core: &AppCore, actions: &[ButtonAction]) -> Vec<String> {
     run_actions_with(core, actions, RunContext::tap())
 }
 
+/// The small on-monitor card for actions whose result is not visible in a
+/// full-screen game. Returns `None` for actions that do not need one.
+fn action_popup(
+    action_type: &str,
+    message: &str,
+    params: &Value,
+) -> Option<crate::popup::PopupPayload> {
+    match action_type {
+        "mic_mute" => Some(crate::popup::action("🎤", "MICROPHONE", message, "")),
+        "mute" => Some(crate::popup::action("🔇", "SOUND", message, "")),
+        "volume_up" => Some(crate::popup::action("🔊", "VOLUME", message, "")),
+        "volume_down" => Some(crate::popup::action("🔉", "VOLUME", message, "")),
+        "change_audio_device" => {
+            let device = params
+                .get("device")
+                .and_then(|value| value.as_str())
+                .unwrap_or(message);
+            Some(crate::popup::action("🔊", "AUDIO", device, ""))
+        }
+        "media_play_pause" | "media_next" | "media_previous" | "media_stop" | "media_app"
+        | "play_sound" | "stop_all_audio" => {
+            Some(crate::popup::action("🎵", "MUSIC", message, ""))
+        }
+        "obs_clip" | "obs_buffer_stop" | "obs_record_start" | "obs_record_stop" => {
+            Some(crate::popup::action("🎬", "OBS", message, ""))
+        }
+        "screenshot" => Some(crate::popup::action("📸", "SCREENSHOT", "Saved to Pictures", "")),
+        "open_application" | "open_folder" => {
+            let path = params
+                .get("path")
+                .and_then(|value| value.as_str())
+                .map(|value| value.trim())
+                .unwrap_or("");
+            let trimmed = message.strip_prefix("Opened: ").unwrap_or(message);
+            let source = if path.is_empty() { trimmed } else { path };
+            let name = Path::new(source)
+                .file_stem()
+                .or_else(|| Path::new(source).file_name())
+                .and_then(|value| value.to_str())
+                .unwrap_or(source);
+            let title = if action_type == "open_folder" {
+                "FOLDER"
+            } else {
+                "OPEN"
+            };
+            Some(crate::popup::action("📂", title, name, ""))
+        }
+        "open_url" => {
+            let url = params
+                .get("url")
+                .and_then(|value| value.as_str())
+                .unwrap_or("");
+            let text = if url.trim().is_empty() {
+                message.strip_prefix("Opened URL: ").unwrap_or(message)
+            } else {
+                url.trim()
+            };
+            Some(crate::popup::action("🌐", "URL", text, ""))
+        }
+        "switch_steam_account" => {
+            let account = params
+                .get("account")
+                .and_then(|value| value.as_str())
+                .unwrap_or(message);
+            Some(crate::popup::action("🎮", "STEAM ACCOUNT", account, ""))
+        }
+        "launch_steam_game" | "launch_epic_game" => {
+            let name = params
+                .get("name")
+                .and_then(|value| value.as_str())
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or(message);
+            Some(crate::popup::action("🎮", "GAME", name, ""))
+        }
+        "keyboard_shortcut" | "discord_mute" | "discord_deafen" | "discord_hotkey" => {
+            Some(crate::popup::action("⌨️", "SHORTCUT", message, ""))
+        }
+        "move_window" | "close_app" => {
+            Some(crate::popup::action("🪟", "WINDOW", message, ""))
+        }
+        "run_command" | "run_ahk_script" | "task_manager" => {
+            Some(crate::popup::action("💻", "RUN", message, ""))
+        }
+        "open_page" => None,
+        "lock_workstation" => Some(crate::popup::action("🔒", "LOCK PC", message, "")),
+        "sleep_pc" => Some(crate::popup::action("🌙", "SLEEP", message, "")),
+        "sign_out" => Some(crate::popup::action("🚪", "SIGN OUT", message, "")),
+        "restart_pc" => Some(crate::popup::action("🔄", "RESTART", message, "")),
+        "shutdown_pc" => Some(crate::popup::action("⏻", "SHUT DOWN", message, "")),
+        "show_desktop" => Some(crate::popup::action("🖥️", "DESKTOP", message, "")),
+        "empty_recycle_bin" => {
+            Some(crate::popup::action("🗑️", "RECYCLE BIN", message, ""))
+        }
+        _ => Some(crate::popup::action("⚡", "ACTION", message, "")),
+    }
+}
+
 pub fn run_actions_with(
     core: &AppCore,
     actions: &[ButtonAction],
@@ -1091,9 +1495,19 @@ pub fn run_actions_with(
 ) -> Vec<String> {
     let settings = core.settings();
     let mut results = Vec::new();
+    // On-screen popup: one per press, on by default (setting: general.actionPopup).
+    let action_popup_enabled = settings
+        .extra
+        .get("general")
+        .and_then(|general| general.get("actionPopup"))
+        .and_then(|value| value.as_bool())
+        .unwrap_or(true);
+    let mut pending_popup: Option<crate::popup::PopupPayload> = None;
 
     for action in actions {
         let params = enrich_params(&settings, action);
+        // Per-action switch in the editor: "Show popup" is on when not set.
+        let show_popup = action_show_popup(action);
 
         if requires_confirmation(&action.action_type) && !context.held {
             if confirm_dangerous(&action.action_type) {
@@ -1102,7 +1516,11 @@ pub fn run_actions_with(
                 let message = confirmation_message(&action.action_type);
                 crate::logging::warn(format!("action armed: {}", message));
                 emit_armed(core.app(), &action.action_type);
-                results.push(message);
+                results.push(message.clone());
+                if action_popup_enabled && show_popup {
+                    pending_popup =
+                        Some(crate::popup::action("⏻", "CONFIRM", &message, ""));
+                }
                 continue;
             }
         }
@@ -1116,28 +1534,81 @@ pub fn run_actions_with(
         match execute(&action.action_type, &params) {
             Ok(Outcome::Done(message)) => {
                 crate::logging::info(format!("action {}: {}", action.action_type, message));
-                results.push(message);
+                results.push(message.clone());
+                if action_popup_enabled && show_popup {
+                    if action.action_type == "random_game" {
+                        // Launching a random game: show which game was picked.
+                        if let Some(name) = message.strip_prefix("Launched random game: ") {
+                            pending_popup = None;
+                            if let Err(error) = crate::popup::show_random(
+                                core.app(),
+                                name,
+                                "Launching…",
+                                crate::popup::LAUNCH_SECS,
+                            ) {
+                                crate::logging::warn(format!(
+                                    "random game popup failed: {}",
+                                    error
+                                ));
+                            }
+                        }
+                    } else if let Some(card) =
+                        action_popup(&action.action_type, &message, &params)
+                    {
+                        pending_popup = Some(card);
+                    }
+                }
             }
             Ok(Outcome::ToggleGaming) => {
                 let gaming = !core.gaming();
                 core.set_gaming(gaming);
-                results.push(if gaming {
-                    "Gaming mode ON".to_string()
-                } else {
-                    "Gaming mode OFF".to_string()
-                });
+                let label = if gaming { "ON" } else { "OFF" };
+                results.push(format!("Gaming mode {}", label));
+                if action_popup_enabled && show_popup {
+                    pending_popup = Some(crate::popup::action("🎯", "GAMING MODE", label, ""));
+                }
             }
             Ok(Outcome::SwitchProfile(profile)) => {
                 core.apply_profile_switch(&profile);
                 if let Err(error) = core.persist() {
                     crate::logging::warn(format!("could not persist profile switch: {}", error));
                 }
-                results.push(format!("Switched to {} profile", profile));
+                let display = core
+                    .config()
+                    .profiles
+                    .iter()
+                    .find(|p| p.id == profile || p.name.eq_ignore_ascii_case(&profile))
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| profile.clone());
+                results.push(format!("Switched to {} profile", display));
+                if action_popup_enabled && show_popup {
+                    pending_popup =
+                        Some(crate::popup::action("🔄", "PROFILE", &display, ""));
+                }
             }
             Ok(Outcome::OpenPage(page)) => match core.open_page(&page) {
                 Some(name) => results.push(format!("Page: {}", name)),
                 None => results.push("Page not found".to_string()),
             },
+            Ok(Outcome::ShowPopup(game)) => {
+                if !show_popup {
+                    // "Show popup" is off for this action: keep the pick quiet.
+                    results.push(format!("Picked: {}", game));
+                } else {
+                    match crate::popup::show_random(
+                        core.app(),
+                        &game,
+                        "Good luck!",
+                        crate::popup::RANDOM_SECS,
+                    ) {
+                        Ok(()) => results.push(format!("Picked: {}", game)),
+                        Err(error) => {
+                            crate::logging::error(format!("random game popup failed: {}", error));
+                            results.push(format!("Random Game popup: {}", error));
+                        }
+                    }
+                }
+            }
             Err(error) => {
                 crate::logging::error(format!("action {} failed: {}", action.action_type, error));
                 results.push(format!("{}: {}", action.action_type, error));
@@ -1148,6 +1619,12 @@ pub fn run_actions_with(
             if delay > 0 {
                 thread::sleep(Duration::from_millis(delay.min(MAX_ACTION_DELAY_MS)));
             }
+        }
+    }
+
+    if let Some(payload) = pending_popup {
+        if let Err(error) = crate::popup::show(core.app(), payload, crate::popup::ACTION_SECS) {
+            crate::logging::warn(format!("action popup failed: {}", error));
         }
     }
 
@@ -1565,6 +2042,10 @@ pub(crate) fn key_name_to_vk(name: &str) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Both Random Game tests change the shared `LAST_RANDOM_GAME`, so they
+    /// take this lock and run one at a time.
+    static RANDOM_GAME_TEST_LOCK: Mutex<()> = Mutex::new(());
     use serde_json::json;
 
     #[test]
@@ -1738,6 +2219,63 @@ mod tests {
     }
 
     #[test]
+    fn random_game_reads_the_game_list() {
+        let games = parse_game_list(&json!(
+            "[{\"name\":\"Fortnite\",\"path\":\"C:\\\\Games\\\\Fortnite.lnk\"},\"steam://rungameid/123456\",{\"name\":\"\",\"path\":\"  \"}]"
+        ));
+        assert_eq!(games.len(), 2, "empty entries are dropped");
+        assert_eq!(games[0].name, "Fortnite");
+        assert_eq!(games[0].path, r"C:\Games\Fortnite.lnk");
+        assert_eq!(games[1].name, "Steam game 123456", "a Steam link gets a name");
+
+        let plain = parse_game_list(&json!([r"C:\Games\Elden Ring.exe"]));
+        assert_eq!(plain.len(), 1);
+        assert_eq!(plain[0].name, "Elden Ring");
+
+        assert!(parse_game_list(&json!("[]")).is_empty());
+        assert!(parse_game_list(&json!("not json")).is_empty());
+    }
+
+    #[test]
+    fn random_game_validates_and_never_repeats_in_a_row() {
+        let _guard = RANDOM_GAME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(validate_type("random_game").is_ok());
+        assert!(validate("random_game", &json!({"games": "[]"})).is_err());
+        assert!(validate(
+            "random_game",
+            &json!({"games": "[{\"name\":\"A\",\"path\":\"a.exe\"}]"})
+        )
+        .is_ok());
+
+        *LAST_RANDOM_GAME.lock().unwrap() = None;
+        let games = vec![
+            GameEntry { name: "A".into(), path: "a.exe".into() },
+            GameEntry { name: "B".into(), path: "b.exe".into() },
+        ];
+        let mut previous = pick_random_game(&games).unwrap().path.clone();
+        for _ in 0..20 {
+            let next = pick_random_game(&games).unwrap().path.clone();
+            assert_ne!(next, previous, "the same game never comes twice in a row");
+            previous = next;
+        }
+        *LAST_RANDOM_GAME.lock().unwrap() = None;
+        let single = vec![GameEntry { name: "A".into(), path: "a.exe".into() }];
+        assert_eq!(pick_random_game(&single).unwrap().path, "a.exe");
+        assert!(pick_random_game(&[]).is_none());
+
+        // Popup mode picks a game but returns a popup outcome instead of opening it.
+        let list = r#"[{"name":"A","path":"a.exe"}]"#;
+        let popup = execute(
+            "random_game",
+            &json!({"games": list, "mode": "popup"}),
+        );
+        assert!(matches!(popup, Ok(Outcome::ShowPopup(name)) if name == "A"));
+        *LAST_RANDOM_GAME.lock().unwrap() = None;
+    }
+
+    #[test]
     fn enrichment_pulls_steam_executable() {
         let mut settings = Settings::default();
         settings
@@ -1752,5 +2290,89 @@ mod tests {
         };
         let params = enrich_params(&settings, &action);
         assert_eq!(params["steamExecutable"], "D:\\Steam\\steam.exe");
+    }
+
+    #[test]
+    fn random_game_reroll_launch_uses_the_game_shown_on_release() {
+        let _guard = RANDOM_GAME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let action = ButtonAction {
+            action_type: "random_game".into(),
+            params: [
+                ("mode".to_string(), json!("reroll")),
+                (
+                    "games".to_string(),
+                    json!(r#"[{"name":"A","path":"a.exe"},{"name":"B","path":"b.exe"}]"#),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            delay_after: Some(500),
+            ..Default::default()
+        };
+        assert!(reroll_action(std::slice::from_ref(&action)).is_some());
+        assert_eq!(random_game_mode(&action), "reroll");
+
+        let launch = reroll_launch_action(
+            &action,
+            &GameEntry {
+                name: "B".into(),
+                path: "b.exe".into(),
+            },
+        );
+        assert_eq!(random_game_mode(&launch), "launch");
+        assert_eq!(launch.delay_after, None);
+        let games = parse_game_list(&launch.params["games"]);
+        assert_eq!(games.len(), 1);
+        assert_eq!(games[0].name, "B");
+        assert_eq!(games[0].path, "b.exe");
+
+        // A test press (no hold) only shows the pick, like the popup mode.
+        *LAST_RANDOM_GAME.lock().unwrap() = None;
+        let list = r#"[{"name":"A","path":"a.exe"}]"#;
+        let shown = execute("random_game", &json!({"games": list, "mode": "reroll"}));
+        assert!(matches!(shown, Ok(Outcome::ShowPopup(name)) if name == "A"));
+        *LAST_RANDOM_GAME.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn steam_games_are_read_from_a_library() {
+        let root = std::env::temp_dir().join(format!(
+            "macrodeck-steam-test-{}",
+            std::process::id()
+        ));
+        let main = root.join("steamapps");
+        let extra = root.join("extra").join("steamapps");
+        fs::create_dir_all(&main).unwrap();
+        fs::create_dir_all(&extra).unwrap();
+        fs::write(
+            main.join("appmanifest_100.acf"),
+            "\"AppState\"\n{\n\t\"appid\"\t\t\"100\"\n\t\"name\"\t\t\"Alpha Game\"\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            main.join("appmanifest_200.acf"),
+            "\"AppState\"\n{\n\t\"appid\"\t\t\"200\"\n\t\"name\"\t\t\"Steamworks Common Redistributables\"\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            extra.join("appmanifest_300.acf"),
+            "\"AppState\"\n{\n\t\"appid\"\t\t\"300\"\n\t\"name\"\t\t\"Beta Game\"\n}\n",
+        )
+        .unwrap();
+
+        let mut games = Vec::new();
+        scan_steam_apps(&main, &mut games);
+        scan_steam_apps(&extra, &mut games);
+        assert_eq!(games.len(), 2);
+        assert!(games.iter().any(|g| g.app_id == "100" && g.name == "Alpha Game"));
+        assert!(games.iter().any(|g| g.app_id == "300" && g.name == "Beta Game"));
+        assert!(
+            games.iter().all(|g| g.app_id != "200"),
+            "Steam tools are skipped"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

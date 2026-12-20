@@ -695,6 +695,8 @@ fn device_worker_loop(
     let mut last_fired: HashMap<String, Instant> = HashMap::new();
     // Buttons with long-press actions that are currently held down.
     let mut pending: HashMap<String, PendingPress> = HashMap::new();
+    // Hold-to-reroll Random Game keys held down right now.
+    let mut rerolls: HashMap<String, PendingReroll> = HashMap::new();
 
     for event in receiver {
         if shutdown.load(Ordering::SeqCst) {
@@ -719,6 +721,38 @@ fn device_worker_loop(
                 .lock()
                 .unwrap()
                 .remove(&(event.device_id.clone(), event.key_id.clone()));
+
+            // Hold-to-reroll Random Game: stop the rolling, then launch the
+            // game that was on the monitor when the key came up.
+            if let Some(reroll) = rerolls.remove(&slot) {
+                reroll.stop.store(true, Ordering::SeqCst);
+                if let Some(worker) = reroll.worker {
+                    let _ = worker.join();
+                }
+                let picked = reroll.chosen.lock().ok().and_then(|chosen| chosen.clone());
+                let held = reroll.started.elapsed();
+                crate::logging::info(format!(
+                    "{} on {} -> {} (reroll, held {} ms)",
+                    event.key_id,
+                    event.device_id,
+                    reroll.button.name,
+                    held.as_millis()
+                ));
+                if let Some(picked) = picked {
+                    let launch = crate::actions::reroll_launch_action(&reroll.action, &picked);
+                    fire_actions(
+                        &core,
+                        &reroll.button,
+                        &[launch],
+                        &event.device_id,
+                        &event.key_id,
+                        false,
+                    );
+                    triggers.fetch_add(1, Ordering::SeqCst);
+                    core.emit_state(&core.app().state::<Arc<KeyboardManager>>().status());
+                }
+                continue;
+            }
 
             // A button with long-press actions waits for the release: a short
             // tap runs its normal actions, a hold runs the second set.
@@ -787,6 +821,75 @@ fn device_worker_loop(
         }
         last_fired.insert(event.key_id.clone(), now);
 
+        // Hold-to-reroll Random Game: while the key is down a worker keeps
+        // changing the name on the monitor; the release launches the last one.
+        let press_set = crate::actions::press_actions(&core, &button);
+        if let Some(action) = crate::actions::reroll_action(&press_set) {
+            let games = crate::actions::reroll_games(&core.settings(), &action);
+            if !games.is_empty() {
+                let stop = Arc::new(AtomicBool::new(false));
+                let chosen: Arc<Mutex<Option<crate::actions::GameEntry>>> =
+                    Arc::new(Mutex::new(None));
+                let handle = core.app().clone();
+                let stop_thread = stop.clone();
+                let chosen_thread = chosen.clone();
+                // "Show popup" off in the editor: the reroll still works, but
+                // no card is drawn on the monitor.
+                let show_popup = crate::actions::action_show_popup(&action);
+                let worker = thread::Builder::new()
+                    .name("deck-reroll".to_string())
+                    .spawn(move || {
+                        loop {
+                            let Some(game) = crate::actions::next_reroll_game(&games) else {
+                                break;
+                            };
+                            if let Ok(mut slot) = chosen_thread.lock() {
+                                *slot = Some(game.clone());
+                            }
+                            if show_popup {
+                                if let Err(error) = crate::popup::show_random(
+                                    &handle,
+                                    &game.name,
+                                    "Release to launch",
+                                    crate::popup::RANDOM_SECS,
+                                ) {
+                                    crate::logging::warn(format!("reroll popup failed: {}", error));
+                                    break;
+                                }
+                            }
+                            for _ in 0..REROLL_STEPS {
+                                if stop_thread.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(REROLL_STEP_MS));
+                            }
+                            if stop_thread.load(Ordering::SeqCst) {
+                                break;
+                            }
+                        }
+                    });
+                match worker {
+                    Ok(worker) => {
+                        rerolls.insert(
+                            slot.clone(),
+                            PendingReroll {
+                                button: button.clone(),
+                                action,
+                                chosen,
+                                stop,
+                                worker: Some(worker),
+                                started: now,
+                            },
+                        );
+                        continue;
+                    }
+                    Err(error) => {
+                        crate::logging::warn(format!("cannot start reroll worker: {}", error));
+                    }
+                }
+            }
+        }
+
         // Players expect a hold to be a second action, so these fire on release.
         if !button.long_press_actions.is_empty() {
             pending.insert(
@@ -820,6 +923,20 @@ fn device_worker_loop(
 
 struct PendingPress {
     button: MacroButton,
+    started: Instant,
+}
+
+/// How often a held Random Game key changes the game on the monitor.
+const REROLL_STEP_MS: u64 = 25;
+const REROLL_STEPS: usize = 16; // 16 × 25 ms = one new name every 400 ms
+
+/// A hold-to-reroll Random Game key that is down right now.
+struct PendingReroll {
+    button: MacroButton,
+    action: ButtonAction,
+    chosen: Arc<Mutex<Option<crate::actions::GameEntry>>>,
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
     started: Instant,
 }
 

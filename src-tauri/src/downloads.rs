@@ -122,7 +122,7 @@ fn scan(prev: &mut HashMap<String, (i64, Instant)>) -> DownloadsState {
     DownloadsState { items }
 }
 
-fn steam_roots() -> Vec<PathBuf> {
+pub(crate) fn steam_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     let mut push = |p: PathBuf| {
         if p.exists() && !roots.iter().any(|r| r == &p) {
@@ -141,7 +141,7 @@ fn steam_roots() -> Vec<PathBuf> {
     roots
 }
 
-fn steam_libraries(root: &Path) -> Vec<PathBuf> {
+pub(crate) fn steam_libraries(root: &Path) -> Vec<PathBuf> {
     let mut libs = vec![root.to_path_buf()];
     let vdf = root.join("steamapps").join("libraryfolders.vdf");
     let text = match fs::read_to_string(&vdf) {
@@ -157,7 +157,7 @@ fn steam_libraries(root: &Path) -> Vec<PathBuf> {
     libs
 }
 
-fn parse_acf(text: &str, key: &str) -> Option<String> {
+pub(crate) fn parse_acf(text: &str, key: &str) -> Option<String> {
     // Match "key"  "value" in ACF-ish format
     let needle = format!("\"{}\"", key.to_ascii_lowercase());
     for line in text.lines() {
