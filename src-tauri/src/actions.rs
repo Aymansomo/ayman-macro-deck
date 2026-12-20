@@ -1371,6 +1371,20 @@ pub fn run_button_with(core: &AppCore, button: &MacroButton, context: RunContext
     run_actions_with(core, &actions, context)
 }
 
+/// The action set the next short press will run, without advancing a toggle.
+/// Use this to look at a button on key down; only the press that runs the
+/// actions may call `press_actions`.
+pub fn peek_actions(core: &AppCore, button: &MacroButton) -> Vec<ButtonAction> {
+    if button.toggle && !button.alternate_actions.is_empty() {
+        return if core.toggle_peek(&button.id) {
+            button.alternate_actions.clone()
+        } else {
+            button.actions.clone()
+        };
+    }
+    button.actions.clone()
+}
+
 /// The action set a short press runs. For a toggle button this alternates
 /// between `actions` (first press) and `alternate_actions` (the 2nd state).
 /// Every entry point - keypad, hook, phone remote, global hotkey - asks here,

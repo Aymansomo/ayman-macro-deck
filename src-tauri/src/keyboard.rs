@@ -823,7 +823,9 @@ fn device_worker_loop(
 
         // Hold-to-reroll Random Game: while the key is down a worker keeps
         // changing the name on the monitor; the release launches the last one.
-        let press_set = crate::actions::press_actions(&core, &button);
+        // Only look here: advancing the toggle happens once, when the press
+        // actually runs below.
+        let press_set = crate::actions::peek_actions(&core, &button);
         if let Some(action) = crate::actions::reroll_action(&press_set) {
             let games = crate::actions::reroll_games(&core.settings(), &action);
             if !games.is_empty() {

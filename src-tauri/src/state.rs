@@ -330,6 +330,17 @@ impl AppCore {
         self.toggles.lock().expect("toggle lock poisoned").clone()
     }
 
+    /// The state the next press of a toggle button will run, without advancing
+    /// it. Used to inspect the button without changing the alternation.
+    pub fn toggle_peek(&self, button_id: &str) -> bool {
+        self.toggles
+            .lock()
+            .expect("toggle lock poisoned")
+            .get(button_id)
+            .copied()
+            .unwrap_or(false)
+    }
+
     pub fn find_button(&self, button_id: &str) -> Option<MacroButton> {
         let config = self.config.read().expect("config lock poisoned");
         for profile in &config.profiles {
