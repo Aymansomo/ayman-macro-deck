@@ -372,6 +372,17 @@ function keyNameFromEvent(event: KeyboardEvent): string | null {
     CapsLock: "CapsLock",
     NumLock: "NumLock",
     ScrollLock: "ScrollLock",
+    BracketLeft: "[",
+    BracketRight: "]",
+    Backslash: "\\",
+    Semicolon: ";",
+    Quote: "'",
+    Comma: ",",
+    Period: ".",
+    Slash: "/",
+    Backquote: "`",
+    Minus: "-",
+    Equal: "=",
   };
 
   return named[code] ?? null;
@@ -995,6 +1006,61 @@ function ParamInput({
               ? "Hold the key: the name changes on the monitor. Release the key to launch the game shown. A quick tap picks one game and launches it."
               : "Picks a game and starts it. Its name shows on the monitor while it opens."}
         </p>
+      </div>
+    );
+  }
+
+  if (def.type === "type_text" && field.key === "mode") {
+    const mode = String(value) === "paste" ? "paste" : "type";
+    const optionClass = (active: boolean) =>
+      `flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-[11px] font-medium transition-colors cursor-pointer ${
+        active
+          ? "bg-[var(--color-accent)]/20 border-[var(--color-accent)]/60 text-[var(--color-accent)]"
+          : "bg-[var(--color-bg-primary)] border-[var(--color-border)] text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] hover:border-[var(--color-border-hover)]"
+      }`;
+    return (
+      <div>
+        <label className="text-[10px] text-[var(--color-text-muted)] mb-1 block">
+          {field.label}
+        </label>
+        <div className="grid grid-cols-2 gap-1.5">
+          <button
+            type="button"
+            onClick={() => onChange("type")}
+            className={optionClass(mode === "type")}
+          >
+            ⌨️ Type the text
+          </button>
+          <button
+            type="button"
+            onClick={() => onChange("paste")}
+            className={optionClass(mode === "paste")}
+          >
+            📋 Paste it (Ctrl+V)
+          </button>
+        </div>
+        <p className="text-[10px] text-[var(--color-text-muted)] mt-1">
+          {mode === "paste"
+            ? "Copies the text to your clipboard, then presses Ctrl+V. The copied text replaces what was in your clipboard."
+            : "Sends the text one character at a time, the way an on-screen keyboard does. A new line presses Enter."}
+        </p>
+      </div>
+    );
+  }
+
+  if (field.type === "textarea") {
+    return (
+      <div>
+        <label className="text-[10px] text-[var(--color-text-muted)] mb-1 block">
+          {field.label}
+        </label>
+        <textarea
+          rows={3}
+          value={String(value)}
+          onChange={(event) => onChange(event.target.value)}
+          placeholder={field.placeholder}
+          className="w-full px-2 py-1.5 rounded-md bg-[var(--color-bg-primary)] border border-[var(--color-border)] text-[11px] text-[var(--color-text-primary)] placeholder:text-[var(--color-text-muted)] outline-none focus:border-[var(--color-accent)] transition-colors resize-y"
+        />
       </div>
     );
   }

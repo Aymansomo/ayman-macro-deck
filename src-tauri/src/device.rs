@@ -365,12 +365,16 @@ impl RawInputManager {
     pub fn start_test(&self) {
         *self.test_candidate.write().unwrap() = None;
         self.testing.store(true, Ordering::SeqCst);
+        // Keys must reach Raw Input to pick the keypad, so the hook must not
+        // hide them while the test waits.
+        crate::keyboard::set_device_testing(true);
         crate::logging::info("device test started: waiting for a physical key");
         self.emit_status();
     }
 
     pub fn stop_test(&self) {
         self.testing.store(false, Ordering::SeqCst);
+        crate::keyboard::set_device_testing(false);
         self.emit_status();
     }
 
@@ -507,6 +511,7 @@ impl RawInputManager {
         let key_id = key.id();
 
         if self.is_testing() {
+            crate::keyfilter::record(keyboard.MakeCode, extended, down, false);
             let candidate = self
                 .devices
                 .read()
@@ -531,8 +536,7 @@ impl RawInputManager {
         }
 
         let Some(selected) = self.selected.read().unwrap().clone() else {
-            // No keypad selected: nothing is the deck, so nothing is hidden.
-            crate::keyboard::record_raw_key(false, keyboard.MakeCode, extended, down);
+            crate::keyfilter::record(keyboard.MakeCode, extended, down, false);
             return;
         };
         let (connected, actual_hardware) = {
@@ -551,8 +555,9 @@ impl RawInputManager {
             self.include_collections(),
             actual_hardware.as_deref(),
         );
-        // The low-level hook reads this to decide whether to hide the key.
-        crate::keyboard::record_raw_key(is_deck, keyboard.MakeCode, extended, down);
+        // The helper hook reads this record to hide the key only when the
+        // selected keypad produced it.
+        crate::keyfilter::record(keyboard.MakeCode, extended, down, is_deck);
         if !is_deck {
             // Never fall back to another keyboard, even if it reports the same
             // physical key.
@@ -788,6 +793,10 @@ fn raw_input_thread(ready: Sender<Result<u32, String>>) {
             return;
         };
 
+        if let Err(error) = crate::keyfilter::open() {
+            crate::logging::error(format!("keypad key filter unavailable: {}", error));
+        }
+
         let device = RAWINPUTDEVICE {
             usUsagePage: HID_USAGE_PAGE_GENERIC,
             usUsage: HID_USAGE_GENERIC_KEYBOARD,
@@ -810,15 +819,24 @@ fn raw_input_thread(ready: Sender<Result<u32, String>>) {
         }
         let _ = ready.send(Ok(current_thread_id()));
 
+        // The helper hook is installed on this thread (it must pump messages).
+        if let Err(error) = crate::keyboard::install_observer_hook() {
+            crate::logging::error(error);
+        }
+
         let mut message = std::mem::zeroed();
         loop {
             let result = GetMessageW(&mut message, None, 0, 0);
             if result.0 <= 0 {
+                // A hook callback is installed on this thread; WM_QUIT also
+                // reaches the hook thread while GetMessageW waits.
                 break;
             }
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+        crate::keyboard::uninstall_observer_hook();
+        crate::keyfilter::close();
 
         let remove = RAWINPUTDEVICE {
             usUsagePage: HID_USAGE_PAGE_GENERIC,

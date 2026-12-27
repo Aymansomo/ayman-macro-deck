@@ -45,6 +45,7 @@ pub const ACTION_TYPES: &[&str] = &[
     "toggle_gaming_mode",
     "switch_profile",
     "keyboard_shortcut",
+    "type_text",
     "discord_mute",
     "discord_deafen",
     "discord_hotkey",
@@ -59,6 +60,7 @@ pub const ACTION_TYPES: &[&str] = &[
     "mute",
     "mic_mute",
     "move_window",
+    "window_control",
     "close_app",
     "stop_all_audio",
     "open_page",
@@ -175,6 +177,8 @@ fn required_params(action_type: &str) -> &'static [&'static str] {
         "media_app" => &["target"],
         "switch_profile" => &["profile"],
         "keyboard_shortcut" => &["keys"],
+        "type_text" => &["text"],
+        "window_control" => &["command"],
         "discord_hotkey" => &["keys"],
         "play_sound" => &["path"],
         _ => &[],
@@ -467,6 +471,30 @@ pub fn execute(action_type: &str, params: &Value) -> Result<Outcome, String> {
             Ok(Outcome::Done(format!("Sent shortcut: {}", keys)))
         }
 
+        // Types a word or sentence into the app in front. "type" sends every
+        // character as text; "paste" puts the text on the clipboard and sends
+        // Ctrl+V, which is faster for long messages.
+        "type_text" => {
+            let text = params["text"]
+                .as_str()
+                .ok_or("missing 'text' parameter")?;
+            if text.is_empty() {
+                return Err("Type Text: the text is empty".to_string());
+            }
+            let mode = params
+                .get("mode")
+                .and_then(|value| value.as_str())
+                .unwrap_or("type");
+            if mode == "paste" {
+                set_clipboard_text(text)?;
+                press_keys(&[0x11, 0x56])?;
+                Ok(Outcome::Done("Pasted text".to_string()))
+            } else {
+                type_unicode_text(text)?;
+                Ok(Outcome::Done("Typed text".to_string()))
+            }
+        }
+
         // Discord has no public API for voice state, so the deck sends the key
         // combination the user bound in Discord -> Settings -> Keybinds. Those
         // keybinds work while Discord sits in the background.
@@ -526,6 +554,38 @@ pub fn execute(action_type: &str, params: &Value) -> Result<Outcome, String> {
                     }
                 ),
             }))
+        }
+
+        // Minimize, maximize, restore or pin a window. No target means the app
+        // in front right now (the game or chat you just left with the key).
+        "window_control" => {
+            let command = params
+                .get("command")
+                .and_then(|value| value.as_str())
+                .unwrap_or("minimize")
+                .trim()
+                .to_ascii_lowercase();
+            let target = params
+                .get("target")
+                .and_then(|value| value.as_str())
+                .unwrap_or("")
+                .trim();
+            let active = target.is_empty()
+                || matches!(
+                    target.to_ascii_lowercase().as_str(),
+                    "active" | "current" | "foreground" | "app in front"
+                );
+            let hwnd = if active {
+                unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }
+            } else {
+                crate::apps::window_for_target(target)
+                    .ok_or_else(|| format!("\"{}\": window not found — is it open?", target))?
+            };
+            if hwnd.0.is_null() {
+                return Err("No app is in front".to_string());
+            }
+            let line = crate::apps::control_window(hwnd, &command)?;
+            Ok(Outcome::Done(line))
         }
 
         "close_app" => {
@@ -1371,6 +1431,34 @@ pub fn run_button_with(core: &AppCore, button: &MacroButton, context: RunContext
     run_actions_with(core, &actions, context)
 }
 
+/// True when this action is a Keyboard Shortcut that the deck keeps sending
+/// while the deck key is held down.
+pub fn is_repeat_action(action: &ButtonAction) -> bool {
+    action.action_type == "keyboard_shortcut"
+        && action
+            .params
+            .get("repeat")
+            .map(|value| value == &Value::Bool(true) || value.as_str() == Some("true"))
+            .unwrap_or(false)
+}
+
+/// How often a held key repeats its shortcut, when any action in the set is a
+/// repeat action. A missing or bad interval falls back to 100 ms.
+pub fn repeat_interval(actions: &[ButtonAction]) -> Option<Duration> {
+    let action = actions.iter().find(|action| is_repeat_action(action))?;
+    let ms = action
+        .params
+        .get("repeatMs")
+        .and_then(|value| {
+            value
+                .as_u64()
+                .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+        })
+        .unwrap_or(100)
+        .clamp(30, 2_000);
+    Some(Duration::from_millis(ms))
+}
+
 /// The action set the next short press will run, without advancing a toggle.
 /// Use this to look at a button on key down; only the press that runs the
 /// actions may call `press_actions`.
@@ -1482,7 +1570,8 @@ fn action_popup(
         "keyboard_shortcut" | "discord_mute" | "discord_deafen" | "discord_hotkey" => {
             Some(crate::popup::action("⌨️", "SHORTCUT", message, ""))
         }
-        "move_window" | "close_app" => {
+        "type_text" => Some(crate::popup::action("📝", "TEXT", message, "")),
+        "move_window" | "window_control" | "close_app" => {
             Some(crate::popup::action("🪟", "WINDOW", message, ""))
         }
         "run_command" | "run_ahk_script" | "task_manager" => {
@@ -1676,7 +1765,7 @@ fn is_extended_key(vk: u16) -> bool {
     matches!(vk, 0x21..=0x2E | 0x5B | 0x5C | 0x6F | 0xA3 | 0xA5)
 }
 
-fn make_scan_input(
+pub(crate) fn make_scan_input(
     scan: u16,
     extended: bool,
     key_up: bool,
@@ -1720,6 +1809,7 @@ fn send_key_once(vk: u16, key_up: bool) -> Result<(), String> {
     } else {
         make_key_input(vk, key_up)
     };
+    let _injecting = crate::keyfilter::InjectionGuard::new();
     let sent = unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
     if sent == 0 {
         let error = unsafe { GetLastError() };
@@ -1747,6 +1837,132 @@ fn press_keys(virtual_keys: &[u16]) -> Result<(), String> {
         thread::sleep(Duration::from_millis(KEY_GAP_MS));
     }
     Ok(())
+}
+
+/// One key event that types a UTF-16 code unit as text instead of a shortcut.
+fn make_unicode_input(
+    unit: u16,
+    key_up: bool,
+) -> windows::Win32::UI::Input::KeyboardAndMouse::INPUT {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VIRTUAL_KEY,
+    };
+
+    let mut flags = KEYEVENTF_UNICODE;
+    if key_up {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(0),
+                wScan: unit,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    }
+}
+
+/// Sends a batch of key events and reports a blocked press instead of
+/// pretending it worked.
+fn send_inputs(
+    inputs: &[windows::Win32::UI::Input::KeyboardAndMouse::INPUT],
+) -> Result<(), String> {
+    use windows::Win32::Foundation::GetLastError;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT};
+
+    if inputs.is_empty() {
+        return Ok(());
+    }
+    let _injecting = crate::keyfilter::InjectionGuard::new();
+    let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
+    if sent as usize != inputs.len() {
+        let error = unsafe { GetLastError() };
+        return Err(format!(
+            "Windows blocked the text input (error {})",
+            error.0
+        ));
+    }
+    Ok(())
+}
+
+/// Types text into the window in front, character by character, the way an
+/// on-screen keyboard does. New lines press Enter and tabs press Tab, so
+/// multi-line messages work in chat boxes.
+fn type_unicode_text(text: &str) -> Result<(), String> {
+    let mut batch = Vec::new();
+    for unit in text.encode_utf16() {
+        if unit == b'\r' as u16 {
+            continue;
+        }
+        if unit == b'\n' as u16 || unit == b'\t' as u16 {
+            if !batch.is_empty() {
+                send_inputs(&batch)?;
+                batch.clear();
+            }
+            let vk = if unit == b'\n' as u16 { 0x0D } else { 0x09 };
+            send_key_once(vk, false)?;
+            send_key_once(vk, true)?;
+            continue;
+        }
+        batch.push(make_unicode_input(unit, false));
+        batch.push(make_unicode_input(unit, true));
+        if batch.len() >= 64 {
+            send_inputs(&batch)?;
+            batch.clear();
+        }
+    }
+    if !batch.is_empty() {
+        send_inputs(&batch)?;
+    }
+    Ok(())
+}
+
+/// Puts text on the Windows clipboard so a following Ctrl+V pastes it.
+fn set_clipboard_text(text: &str) -> Result<(), String> {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows::Win32::System::Ole::CF_UNICODETEXT;
+
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = wide.len() * std::mem::size_of::<u16>();
+
+    unsafe {
+        // Another app can hold the clipboard for a moment; try a few times.
+        let mut opened = false;
+        for _ in 0..5 {
+            if OpenClipboard(None).is_ok() {
+                opened = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+        if !opened {
+            return Err("The clipboard is busy — try again".to_string());
+        }
+
+        let result = (|| -> Result<(), String> {
+            EmptyClipboard().map_err(|error| format!("clipboard: {}", error))?;
+            let memory = GlobalAlloc(GMEM_MOVEABLE, bytes)
+                .map_err(|error| format!("clipboard: {}", error))?;
+            let pointer = GlobalLock(memory);
+            if pointer.is_null() {
+                return Err("clipboard: could not lock memory".to_string());
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), pointer as *mut u16, wide.len());
+            let _ = GlobalUnlock(memory);
+            SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(memory.0)))
+                .map_err(|error| format!("clipboard: {}", error))?;
+            Ok(())
+        })();
+        let _ = CloseClipboard();
+        result
+    }
 }
 
 /// Executable file name of a process, e.g. `Discord.exe`, so Discord's own
@@ -1965,6 +2181,7 @@ fn send_media_key(vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) 
                 },
             },
         };
+        let _injecting = crate::keyfilter::InjectionGuard::new();
         let _ = SendInput(&[down, up], std::mem::size_of::<INPUT>() as i32);
     }
 }
@@ -2025,6 +2242,17 @@ pub(crate) fn key_name_to_vk(name: &str) -> Option<u16> {
         "capslock" => Some(0x14),
         "numlock" => Some(0x90),
         "scrolllock" => Some(0x91),
+        "[" => Some(0xDB),
+        "]" => Some(0xDD),
+        "\\" => Some(0xDC),
+        ";" => Some(0xBA),
+        "'" => Some(0xDE),
+        "," => Some(0xBC),
+        "." => Some(0xBE),
+        "/" => Some(0xBF),
+        "`" => Some(0xC0),
+        "-" => Some(0xBD),
+        "=" => Some(0xBB),
         _ => None,
     };
     if named.is_some() {
@@ -2113,7 +2341,61 @@ mod tests {
     #[test]
     fn validates_shortcut_combinations() {
         assert!(validate("keyboard_shortcut", &json!({"keys": "Ctrl+Shift+M"})).is_ok());
+        assert!(validate("keyboard_shortcut", &json!({"keys": "Ctrl+Alt+["})).is_ok());
         assert!(validate("keyboard_shortcut", &json!({"keys": "Ctrl+Banana"})).is_err());
+    }
+
+    #[test]
+    fn text_and_window_actions_validate() {
+        assert!(validate("type_text", &json!({"text": "hi"})).is_ok());
+        assert!(validate("type_text", &json!({"text": "   "})).is_err());
+        assert!(validate("type_text", &json!({})).is_err());
+        assert!(validate("window_control", &json!({"command": "minimize"})).is_ok());
+        assert!(validate("window_control", &json!({})).is_err());
+    }
+
+    #[test]
+    fn repeat_is_opt_in_and_reads_its_interval() {
+        let plain = ButtonAction {
+            action_type: "keyboard_shortcut".into(),
+            params: [("keys".to_string(), json!("F"))].into_iter().collect(),
+            ..Default::default()
+        };
+        assert!(!is_repeat_action(&plain));
+        assert!(repeat_interval(std::slice::from_ref(&plain)).is_none());
+
+        let held = ButtonAction {
+            action_type: "keyboard_shortcut".into(),
+            params: [
+                ("keys".to_string(), json!("F")),
+                ("repeat".to_string(), json!(true)),
+                ("repeatMs".to_string(), json!("50")),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        assert!(is_repeat_action(&held));
+        assert_eq!(
+            repeat_interval(std::slice::from_ref(&held)),
+            Some(Duration::from_millis(50))
+        );
+
+        let bad = ButtonAction {
+            action_type: "keyboard_shortcut".into(),
+            params: [
+                ("keys".to_string(), json!("F")),
+                ("repeat".to_string(), json!(true)),
+                ("repeatMs".to_string(), json!("fast")),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        assert_eq!(
+            repeat_interval(std::slice::from_ref(&bad)),
+            Some(Duration::from_millis(100))
+        );
     }
 
     #[test]
@@ -2160,6 +2442,8 @@ mod tests {
         assert_eq!(key_name_to_vk("m"), Some(0x4D));
         assert_eq!(key_name_to_vk("f5"), Some(0x74));
         assert_eq!(key_name_to_vk("enter"), Some(0x0D));
+        assert_eq!(key_name_to_vk("["), Some(0xDB));
+        assert_eq!(key_name_to_vk("]"), Some(0xDD));
         assert_eq!(key_name_to_vk("banana"), None);
     }
 

@@ -16,6 +16,7 @@ mod device;
 mod focus;
 mod keyid;
 mod keyboard;
+mod keyfilter;
 mod logging;
 mod mediasessions;
 mod mic;
@@ -1500,7 +1501,7 @@ pub fn run() {
 
             let core = AppCore::new(app.handle().clone());
             let (device_tx, device_rx) = channel::<DeviceKeyEvent>();
-            let keyboard = KeyboardManager::new(core.clone(), device_rx, device_tx.clone());
+            let keyboard = KeyboardManager::new(core.clone(), device_rx);
             let devices = RawInputManager::new(app.handle().clone(), device_tx);
             RawInputManager::install(devices.clone());
 

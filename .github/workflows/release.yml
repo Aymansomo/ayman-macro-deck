@@ -36,6 +36,9 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Build keypad key filter
+        run: cargo build --release -p ayman-hook-dll --manifest-path src-tauri/Cargo.toml
+
       - name: Build and publish release
         uses: tauri-apps/tauri-action@v0
         env:

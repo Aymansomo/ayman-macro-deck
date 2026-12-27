@@ -4,36 +4,25 @@
 //! - Macros are dispatched from `DeviceKeyEvent`s produced by the Raw Input
 //!   manager, which verifies the originating `HANDLE` belongs to the selected
 //!   USB keypad. The main keyboard can never trigger a macro.
-//! - The `WH_KEYBOARD_LL` hook hides a bound deck key so it never types. It sets
-//!   no state of its own: it attributes each candidate key to a device through
-//!   the shared Raw Input record (see `deck_owns_key`), so the same scan code
-//!   pressed on the main keyboard is passed through untouched.
+//! - A helper hook (ayman_hook.dll) hides a bound key only when the Raw Input
+//!   record for that key says the selected keypad sent it. Keys from the main
+//!   keyboard pass untouched, so the same key keeps typing on that keyboard.
 //! - Actions still run through the one existing `actions::run_button` engine.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::{Emitter, Manager};
-use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, PostThreadMessageW, SetWindowsHookExW,
-    TranslateMessage, UnhookWindowsHookEx, HC_ACTION, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL,
-    WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
-};
-
 use crate::device::DeviceKeyEvent;
 use crate::keyid::KeyId;
 use crate::models::{AppConfig, ButtonAction, MacroButton};
 use crate::shortcut::Shortcut;
 use crate::state::AppCore;
-
-const LLKHF_INJECTED: u32 = 0x10;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -63,112 +52,59 @@ struct Binding {
     button_name: String,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct KeyInput {
-    pub scan: u16,
-    pub extended: bool,
-    pub up: bool,
-    pub injected: bool,
-}
-
-/// Device name used for macros dispatched from the low-level hook. The hook
-/// cannot report a device, so these events carry their own source tag.
-const HOOK_SOURCE: &str = "hook";
-
-/// Bound deck keys are swallowed by the low-level hook so they never type.
-/// Windows cannot tell keyboards apart at this layer, so the hook asks the Raw
-/// Input records which device produced the key before hiding it.
+/// Bound deck keys are hidden by the helper hook so they never type.
 static SUPPRESS_BOUND_KEYS: AtomicBool = AtomicBool::new(true);
 
-/// A physical key event seen by the Raw Input listener, used to attribute a
-/// `WH_KEYBOARD_LL` callback (which carries no device) to a real keyboard.
-#[derive(Clone, Copy, Debug)]
-struct RawKeyRecord {
-    /// True when the record came from the selected macro keypad.
-    deck: bool,
-    scan: u16,
-    extended: bool,
-    down: bool,
-    at: Instant,
+static DEVICE_TESTING: AtomicBool = AtomicBool::new(false);
+static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Installs the keypad key filter on the calling thread (the Raw Input thread,
+/// which pumps messages). The helper DLL runs a `WH_KEYBOARD` hook in other
+/// programs; it hides a bound key only when the Raw Input record of that key
+/// says the selected keypad sent it.
+pub fn install_observer_hook() -> Result<(), String> {
+    crate::keyfilter::install_hook()?;
+    HOOK_ACTIVE.store(true, Ordering::SeqCst);
+    crate::logging::info("keypad key filter installed");
+    Ok(())
 }
 
-/// Raw Input and the low-level hook race for the same key press: either may be
-/// reported first. Records are kept this long and the hook waits briefly for the
-/// matching one instead of guessing (guessing would eat main-keyboard keys).
-const RAW_KEY_TTL: Duration = Duration::from_millis(150);
-/// 25 ms is still far below the 300 ms hook timeout, and it only applies to a
-/// bound key whose Raw Input record has not arrived yet (a record normally ends
-/// the wait in about a millisecond). At 6 ms a busy system could miss it, and
-/// the key then typed its character *and* ran its macro.
-const HOOK_RAW_WAIT: Duration = Duration::from_millis(25);
-
-static RAW_KEYS: Mutex<VecDeque<RawKeyRecord>> = Mutex::new(VecDeque::new());
-
-/// Called by the Raw Input listener for every physical key event it receives.
-/// `deck` is the same isolation verdict used to dispatch macros, so a key is
-/// only hidden when the selected keypad really produced it.
-pub fn record_raw_key(deck: bool, scan: u16, extended: bool, down: bool) {
-    let now = Instant::now();
-    let mut keys = RAW_KEYS.lock().unwrap();
-    while keys
-        .front()
-        .is_some_and(|key| now.duration_since(key.at) >= RAW_KEY_TTL)
-    {
-        keys.pop_front();
+pub fn uninstall_observer_hook() {
+    if HOOK_ACTIVE.swap(false, Ordering::SeqCst) {
+        crate::keyfilter::uninstall_hook();
+        crate::logging::info("keypad key filter removed");
     }
-    keys.push_back(RawKeyRecord {
-        deck,
-        scan,
-        extended,
-        down,
-        at: now,
-    });
 }
 
-/// Removes the newest unconsumed record for this exact key event and reports
-/// whether it came from the macro keypad. `None` means Raw Input has not
-/// reported the event yet.
-fn take_raw_key(scan: u16, extended: bool, down: bool) -> Option<bool> {
-    let now = Instant::now();
-    let mut keys = RAW_KEYS.lock().unwrap();
-    while keys
-        .front()
-        .is_some_and(|key| now.duration_since(key.at) >= RAW_KEY_TTL)
-    {
-        keys.pop_front();
-    }
-    let index = keys
-        .iter()
-        .rposition(|key| key.scan == scan && key.extended == extended && key.down == down)?;
-    keys.remove(index).map(|key| key.deck)
+pub fn hook_active() -> bool {
+    HOOK_ACTIVE.load(Ordering::SeqCst)
 }
 
-/// True only when the selected macro keypad produced this key. The main
-/// keyboard's identical key is never hidden or turned into a macro.
-fn deck_owns_key(scan: u16, extended: bool, down: bool) -> bool {
-    if let Some(deck) = take_raw_key(scan, extended, down) {
-        return deck;
-    }
-    let deadline = Instant::now() + HOOK_RAW_WAIT;
-    while Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(1));
-        if let Some(deck) = take_raw_key(scan, extended, down) {
-            return deck;
-        }
-    }
-    // Unknown source: keep typing unaffected rather than eat a main-keyboard key.
-    false
+/// Publishes capture state (bound keys + on/off) to the helper hook.
+pub fn sync_filter_enabled() {
+    let paused = CONTEXT
+        .get()
+        .map(|context| context.paused.load(Ordering::SeqCst))
+        .unwrap_or(false);
+    let enabled = SUPPRESS_BOUND_KEYS.load(Ordering::SeqCst)
+        && !DEVICE_TESTING.load(Ordering::SeqCst)
+        && !paused;
+    crate::keyfilter::set_capture(enabled);
 }
 
-pub fn suppress_bound_keys() -> bool {
-    SUPPRESS_BOUND_KEYS.load(Ordering::SeqCst)
+/// Publishes the bound keys and capture state. Called after the shared memory
+/// block is created and after every shortcut reload.
+pub fn publish_filter() {
+    if let Some(context) = CONTEXT.get() {
+        let captured = context.swallow.lock().unwrap().clone();
+        crate::keyfilter::set_bound(&captured);
+    }
+    sync_filter_enabled();
 }
 
 pub fn set_suppress_bound_keys(suppress: bool) {
     SUPPRESS_BOUND_KEYS.store(suppress, Ordering::SeqCst);
-    if let Some(context) = CONTEXT.get() {
-        context.swallowed_down.lock().unwrap().clear();
-    }
+    sync_filter_enabled();
     crate::logging::info(if suppress {
         "bound deck keys are captured: they run their macro and never type"
     } else {
@@ -176,124 +112,36 @@ pub fn set_suppress_bound_keys(suppress: bool) {
     });
 }
 
-/// State for the LL hook: it hides bound deck keys from every application and
-/// hands them to the one action worker.
+/// The device test needs the keypad's keys to reach Raw Input, so bound keys
+/// are not hidden while it runs.
+pub fn set_device_testing(testing: bool) {
+    DEVICE_TESTING.store(testing, Ordering::SeqCst);
+    sync_filter_enabled();
+}
+
+/// Shared state of the keyboard engine: shown shortcuts, the bound keys that
+/// are hidden, and pause/diagnostic counters.
 struct HookContext {
     /// Bindings are kept only so the UI can display configured shortcuts.
     bindings: Mutex<HashMap<Shortcut, Binding>>,
-    /// `(scan, extended)` of keys that must not reach the focused window.
+    /// `(scan, extended)` of keys bound to macros.
     swallow: Mutex<HashSet<(u16, bool)>>,
-    /// Bound keys currently held down, so key-up and auto-repeat stay hidden.
-    swallowed_down: Mutex<HashSet<(u16, bool)>>,
-    dispatch: Sender<DeviceKeyEvent>,
     events: AtomicU64,
-    physical_events: AtomicU64,
     paused: AtomicBool,
 }
 
 impl HookContext {
-    fn new(dispatch: Sender<DeviceKeyEvent>) -> Self {
+    fn new() -> Self {
         Self {
             bindings: Mutex::new(HashMap::new()),
             swallow: Mutex::new(HashSet::new()),
-            swallowed_down: Mutex::new(HashSet::new()),
-            dispatch,
             events: AtomicU64::new(0),
-            physical_events: AtomicU64::new(0),
             paused: AtomicBool::new(false),
         }
-    }
-
-    /// Observes an event for diagnostics. Always returns; never blocks input.
-    fn observe(&self, input: KeyInput) {
-        let seen = self.events.fetch_add(1, Ordering::Relaxed);
-        if seen < 40 {
-            crate::logging::info(format!(
-                "observed key event #{} scan={} extended={} up={} injected={}",
-                seen + 1,
-                input.scan,
-                input.extended,
-                input.up,
-                input.injected
-            ));
-        }
-        if !input.injected {
-            self.physical_events.fetch_add(1, Ordering::Relaxed);
-        }
-        let _ = self.paused.load(Ordering::SeqCst);
     }
 }
 
 static CONTEXT: OnceLock<Arc<HookContext>> = OnceLock::new();
-
-unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code != HC_ACTION as i32 {
-        return CallNextHookEx(None, code, wparam, lparam);
-    }
-
-    let Some(context) = CONTEXT.get() else {
-        return CallNextHookEx(None, code, wparam, lparam);
-    };
-
-    let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-    let message = wparam.0 as u32;
-    let up = message == WM_KEYUP || message == WM_SYSKEYUP;
-    let down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
-
-    if !up && !down {
-        return CallNextHookEx(None, code, wparam, lparam);
-    }
-
-    let flags = info.flags.0;
-    let scan = info.scanCode as u16;
-    let extended = flags & 0x01 != 0;
-    let injected = flags & LLKHF_INJECTED != 0;
-    context.observe(KeyInput {
-        scan,
-        extended,
-        up,
-        injected,
-    });
-
-    // Keys produced by our own actions are never swallowed.
-    if injected {
-        return CallNextHookEx(None, code, wparam, lparam);
-    }
-
-    let capture = suppress_bound_keys() && !context.paused.load(Ordering::SeqCst);
-
-    let captured = capture && context.swallow.lock().unwrap().contains(&(scan, extended));
-
-    if down && captured && deck_owns_key(scan, extended, true) {
-        // Hide the key from every application and run its macro from the
-        // action worker. Auto-repeat only counts as one press.
-        let first_press = context
-            .swallowed_down
-            .lock()
-            .unwrap()
-            .insert((scan, extended));
-        if first_press {
-            let _ = context.dispatch.send(DeviceKeyEvent {
-                device_id: HOOK_SOURCE.to_string(),
-                key_id: KeyId::from_raw(scan, extended, info.vkCode as u16).id(),
-                down: true,
-            });
-        }
-        return LRESULT(1);
-    }
-
-    if up && context.swallowed_down.lock().unwrap().remove(&(scan, extended)) {
-        let _ = take_raw_key(scan, extended, false);
-        let _ = context.dispatch.send(DeviceKeyEvent {
-            device_id: HOOK_SOURCE.to_string(),
-            key_id: KeyId::from_raw(scan, extended, info.vkCode as u16).id(),
-            down: false,
-        });
-        return LRESULT(1);
-    }
-
-    CallNextHookEx(None, code, wparam, lparam)
-}
 
 /// Physical keys the hook must hide: enabled buttons with real actions whose
 /// trigger (or pinned physical key) is a bare, unmodified key.
@@ -468,8 +316,6 @@ fn build_bindings_for(
 pub struct KeyboardManager {
     core: Arc<AppCore>,
     context: Arc<HookContext>,
-    thread: Mutex<Option<JoinHandle<()>>>,
-    thread_id: AtomicU32,
     running: AtomicBool,
     error: Mutex<Option<String>>,
     device_receiver: Mutex<Option<Receiver<DeviceKeyEvent>>>,
@@ -480,16 +326,12 @@ pub struct KeyboardManager {
 }
 
 impl KeyboardManager {
-    pub fn new(
-        core: Arc<AppCore>,
-        device_receiver: Receiver<DeviceKeyEvent>,
-        device_sender: Sender<DeviceKeyEvent>,
-    ) -> Arc<Self> {
+    pub fn new(core: Arc<AppCore>, device_receiver: Receiver<DeviceKeyEvent>) -> Arc<Self> {
+        let context = Arc::new(HookContext::new());
+        let _ = CONTEXT.set(context.clone());
         Arc::new(Self {
             core,
-            context: Arc::new(HookContext::new(device_sender)),
-            thread: Mutex::new(None),
-            thread_id: AtomicU32::new(0),
+            context,
             running: AtomicBool::new(false),
             error: Mutex::new(None),
             device_receiver: Mutex::new(Some(device_receiver)),
@@ -500,6 +342,9 @@ impl KeyboardManager {
         })
     }
 
+    /// Starts the action worker and loads the shortcuts. The low-level hook
+    /// itself is installed by the Raw Input listener thread, which owns the
+    /// Raw Input window the hook pumps for device attribution.
     pub fn start(&self) -> Result<(), String> {
         if self.running.load(Ordering::SeqCst) {
             return Ok(());
@@ -518,88 +363,21 @@ impl KeyboardManager {
             *self.device_worker.lock().unwrap() = Some(handle);
         }
 
-        let _ = CONTEXT.set(self.context.clone());
-
-        let (ready_tx, ready_rx) = channel::<Result<u32, String>>();
-        let handle = thread::Builder::new()
-            .name("deck-keyboard-observer".to_string())
-            .spawn(move || unsafe {
-                match SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), None, 0) {
-                    Ok(hook) => {
-                        let thread_id = GetCurrentThreadId();
-                        crate::logging::info(format!(
-                            "keyboard observer thread {} installed, pumping messages",
-                            thread_id
-                        ));
-                        let _ = ready_tx.send(Ok(thread_id));
-                        let mut message = MSG::default();
-                        loop {
-                            let result = GetMessageW(&mut message, None, 0, 0);
-                            if result.0 <= 0 {
-                                crate::logging::warn(format!(
-                                    "observer message loop ended (GetMessage returned {})",
-                                    result.0
-                                ));
-                                break;
-                            }
-                            let _ = TranslateMessage(&message);
-                            DispatchMessageW(&message);
-                        }
-                        let _ = UnhookWindowsHookEx(hook);
-                        crate::logging::info("keyboard observer uninstalled");
-                    }
-                    Err(error) => {
-                        let _ = ready_tx.send(Err(format!(
-                            "cannot install keyboard observer: {}",
-                            error
-                        )));
-                    }
-                }
-            })
-            .map_err(|e| format!("cannot start keyboard observer thread: {}", e))?;
-
-        match ready_rx.recv_timeout(Duration::from_secs(5)) {
-            Ok(Ok(thread_id)) => {
-                self.thread_id.store(thread_id, Ordering::SeqCst);
-                *self.thread.lock().expect("thread lock poisoned") = Some(handle);
-                self.running.store(true, Ordering::SeqCst);
-                *self.error.lock().expect("error lock poisoned") = None;
-                let count = self.reload()?;
-                crate::logging::info(format!("keyboard observer running; {} configured shortcut(s)", count));
-                Ok(())
-            }
-            Ok(Err(error)) => {
-                *self.error.lock().expect("error lock poisoned") = Some(error.clone());
-                crate::logging::error(&error);
-                Err(error)
-            }
-            Err(_) => {
-                let error = "keyboard observer did not start in time".to_string();
-                *self.error.lock().expect("error lock poisoned") = Some(error.clone());
-                crate::logging::error(&error);
-                Err(error)
-            }
-        }
+        self.running.store(true, Ordering::SeqCst);
+        *self.error.lock().expect("error lock poisoned") = None;
+        let count = self.reload()?;
+        crate::logging::info(format!(
+            "keyboard engine ready; {} configured shortcut(s)",
+            count
+        ));
+        Ok(())
     }
 
     pub fn stop(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
-        if self.running.swap(false, Ordering::SeqCst) {
-            let thread_id = self.thread_id.swap(0, Ordering::SeqCst);
-            if thread_id != 0 {
-                unsafe {
-                    let _ = PostThreadMessageW(thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
-                }
-            }
-            if let Some(handle) = self.thread.lock().expect("thread lock poisoned").take() {
-                let _ = handle.join();
-            }
-            crate::logging::info("keyboard observer stopped");
-        }
-
-        // The device worker observes the shutdown flag on its next event; the
-        // Raw Input listener is stopped by RawInputManager::stop() as well.
+        self.running.store(false, Ordering::SeqCst);
         self.pressed.lock().unwrap().clear();
+        crate::logging::info("keyboard engine stopped");
     }
 
     /// Rebuilds the shown shortcuts and the set of keys the hook captures.
@@ -614,11 +392,28 @@ impl KeyboardManager {
             .bindings
             .lock()
             .expect("bindings lock poisoned") = bindings;
-        *self
-            .context
-            .swallow
-            .lock()
-            .expect("capture lock poisoned") = capture_keys(&self.core);
+        let captured = capture_keys(&self.core);
+        {
+            let mut swallow = self.context.swallow.lock().expect("capture lock poisoned");
+            if *swallow != captured {
+                let mut keys: Vec<(u16, bool)> = captured.iter().copied().collect();
+                keys.sort();
+                crate::logging::info(format!(
+                    "hidden deck keys: {}",
+                    keys.iter()
+                        .map(|(scan, extended)| format!(
+                            "{:02X}{}",
+                            scan,
+                            if *extended { "E0" } else { "" }
+                        ))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ));
+            }
+            *swallow = captured.clone();
+        }
+        crate::keyfilter::set_bound(&captured);
+        sync_filter_enabled();
         Ok(count)
     }
 
@@ -627,6 +422,7 @@ impl KeyboardManager {
         if !paused {
             self.pressed.lock().unwrap().clear();
         }
+        sync_filter_enabled();
         crate::logging::info(if paused {
             "macro engine paused"
         } else {
@@ -655,7 +451,7 @@ impl KeyboardManager {
         shortcuts.sort_by(|a, b| a.shortcut.cmp(&b.shortcut));
 
         KeyboardStatus {
-            running: self.running.load(Ordering::SeqCst),
+            running: self.running.load(Ordering::SeqCst) && hook_active(),
             paused: self.paused(),
             error: self.error.lock().expect("error lock poisoned").clone(),
             shortcut_count: shortcuts.len(),
@@ -697,12 +493,22 @@ fn device_worker_loop(
     let mut pending: HashMap<String, PendingPress> = HashMap::new();
     // Hold-to-reroll Random Game keys held down right now.
     let mut rerolls: HashMap<String, PendingReroll> = HashMap::new();
+    // Keyboard Shortcut keys that keep repeating while held down.
+    let mut repeats: HashMap<String, PendingRepeat> = HashMap::new();
 
     for event in receiver {
         if shutdown.load(Ordering::SeqCst) {
             break;
         }
         if core.app().state::<Arc<KeyboardManager>>().paused() {
+            // A held repeat key stops when the engine is paused. Its key-up
+            // may never be seen while paused, so drop the state here.
+            for (_, repeat) in repeats.drain() {
+                repeat.stop.store(true, Ordering::SeqCst);
+                if let Some(worker) = repeat.worker {
+                    let _ = worker.join();
+                }
+            }
             continue;
         }
 
@@ -721,6 +527,22 @@ fn device_worker_loop(
                 .lock()
                 .unwrap()
                 .remove(&(event.device_id.clone(), event.key_id.clone()));
+
+            // Auto-repeat while held: the key came up, stop sending.
+            if let Some(repeat) = repeats.remove(&slot) {
+                repeat.stop.store(true, Ordering::SeqCst);
+                if let Some(worker) = repeat.worker {
+                    let _ = worker.join();
+                }
+                crate::logging::info(format!(
+                    "{} on {} -> {} (repeat, held {} ms)",
+                    event.key_id,
+                    event.device_id,
+                    repeat.button_name,
+                    repeat.started.elapsed().as_millis()
+                ));
+                continue;
+            }
 
             // Hold-to-reroll Random Game: stop the rolling, then launch the
             // game that was on the monitor when the key came up.
@@ -892,6 +714,49 @@ fn device_worker_loop(
             }
         }
 
+        // Auto-repeat while held: a Keyboard Shortcut marked "Repeat while
+        // held" runs all actions once now, then keeps sending the shortcut
+        // while the key stays down. It answers on key-down, so it takes the
+        // place of hold actions for this button.
+        let press_set = crate::actions::peek_actions(&core, &button);
+        if let Some(interval) = crate::actions::repeat_interval(&press_set) {
+            let actions = crate::actions::press_actions(&core, &button);
+            fire_actions(
+                &core,
+                &button,
+                &actions,
+                &event.device_id,
+                &event.key_id,
+                false,
+            );
+            triggers.fetch_add(1, Ordering::SeqCst);
+            core.emit_state(&core.app().state::<Arc<KeyboardManager>>().status());
+
+            let repeat_actions: Vec<ButtonAction> = actions
+                .iter()
+                .filter(|action| crate::actions::is_repeat_action(action))
+                .cloned()
+                .collect();
+            let stop = Arc::new(AtomicBool::new(false));
+            match spawn_repeat_worker(core.clone(), repeat_actions, interval, stop.clone()) {
+                Ok(worker) => {
+                    repeats.insert(
+                        slot,
+                        PendingRepeat {
+                            button_name: button.name.clone(),
+                            stop,
+                            worker: Some(worker),
+                            started: now,
+                        },
+                    );
+                }
+                Err(error) => {
+                    crate::logging::warn(format!("cannot start repeat worker: {}", error));
+                }
+            }
+            continue;
+        }
+
         // Players expect a hold to be a second action, so these fire on release.
         if !button.long_press_actions.is_empty() {
             pending.insert(
@@ -921,6 +786,13 @@ fn device_worker_loop(
         // pressed while gaming does not silently return to Normal.
         core.emit_state(&core.app().state::<Arc<KeyboardManager>>().status());
     }
+
+    for (_, repeat) in repeats.drain() {
+        repeat.stop.store(true, Ordering::SeqCst);
+        if let Some(worker) = repeat.worker {
+            let _ = worker.join();
+        }
+    }
 }
 
 struct PendingPress {
@@ -940,6 +812,55 @@ struct PendingReroll {
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     started: Instant,
+}
+
+/// A Keyboard Shortcut key held down that repeats until release.
+struct PendingRepeat {
+    button_name: String,
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+    started: Instant,
+}
+
+/// Sends the repeat actions again and again until `stop` is set or the engine
+/// is paused. The first press has already been sent by the worker loop.
+fn spawn_repeat_worker(
+    core: Arc<AppCore>,
+    actions: Vec<ButtonAction>,
+    interval: Duration,
+    stop: Arc<AtomicBool>,
+) -> std::io::Result<JoinHandle<()>> {
+    thread::Builder::new()
+        .name("deck-repeat".to_string())
+        .spawn(move || loop {
+            let mut slept = Duration::ZERO;
+            while slept < interval {
+                if stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                let step = (interval - slept).min(Duration::from_millis(15));
+                thread::sleep(step);
+                slept += step;
+            }
+            if stop.load(Ordering::SeqCst) {
+                return;
+            }
+            if core.app().state::<Arc<KeyboardManager>>().paused() {
+                return;
+            }
+            for action in &actions {
+                if stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                let params = serde_json::Value::Object(action.params.clone());
+                if let Err(error) = crate::actions::execute(&action.action_type, &params) {
+                    crate::logging::warn(format!(
+                        "repeat {} failed: {}",
+                        action.action_type, error
+                    ));
+                }
+            }
+        })
 }
 
 /// How long a key must be held for its long-press actions (450 ms by default).
@@ -1037,63 +958,6 @@ mod tests {
     use super::*;
     use crate::models::{AppConfig, ButtonAction, MacroButton, Profile};
 
-    fn context_with(shortcut: &str, button_id: &str) -> Arc<HookContext> {
-        let (sender, _receiver) = channel::<DeviceKeyEvent>();
-        let context = Arc::new(HookContext::new(sender));
-        let parsed = Shortcut::parse(shortcut).unwrap();
-        context.bindings.lock().unwrap().insert(
-            parsed,
-            Binding {
-                button_id: button_id.to_string(),
-                button_name: "Test".to_string(),
-            },
-        );
-        context
-    }
-
-    fn input(shortcut: &str, up: bool) -> KeyInput {
-        let parsed = Shortcut::parse(shortcut).unwrap();
-        let (scan, extended) = parsed.key.scan().unwrap();
-        KeyInput {
-            scan,
-            extended,
-            up,
-            injected: false,
-        }
-    }
-
-    #[test]
-    fn observer_never_dispatches_or_consumes() {
-        let context = context_with("Numpad1", "b1");
-        let before = context.bindings.lock().unwrap().len();
-        context.observe(input("Numpad1", false));
-        context.observe(input("Numpad1", true));
-        assert_eq!(context.events.load(Ordering::Relaxed), 2);
-        assert_eq!(context.physical_events.load(Ordering::Relaxed), 2);
-        assert_eq!(context.bindings.lock().unwrap().len(), before);
-    }
-
-    #[test]
-    fn injected_events_are_not_counted_as_physical() {
-        let context = context_with("Numpad1", "b1");
-        let mut injected = input("Numpad1", false);
-        injected.injected = true;
-        context.observe(injected);
-        assert_eq!(context.events.load(Ordering::Relaxed), 1);
-        assert_eq!(context.physical_events.load(Ordering::Relaxed), 0);
-    }
-
-    #[test]
-    fn only_the_selected_keypad_owns_a_captured_key() {
-        record_raw_key(true, 0x50, true, true);
-        assert!(deck_owns_key(0x50, true, true), "the deck key is captured");
-
-        // Same scan code from the main keyboard (or an unknown source) must
-        // keep typing and never run a macro.
-        record_raw_key(false, 0x50, true, true);
-        assert!(!deck_owns_key(0x50, true, true));
-        assert!(!deck_owns_key(0x48, true, true), "unrecorded key passes through");
-    }
 
     #[test]
     fn action_errors_are_detected_for_ui_events() {
@@ -1182,4 +1046,8 @@ mod tests {
             "the switch button from Normal must remain reachable while Work is active"
         );
     }
+
+
+
+
 }

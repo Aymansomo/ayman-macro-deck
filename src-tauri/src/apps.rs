@@ -293,6 +293,71 @@ pub(crate) fn move_app_window(hwnd: HWND, monitor: &Monitor, placement: &str) ->
     Some(format!("{} ({})", placed.rect_text(), monitor.name))
 }
 
+/// Minimizes, maximizes, restores or pins (always on top) one open window.
+/// `command` is one of minimize, maximize, restore, pin, unpin.
+pub(crate) fn control_window(hwnd: HWND, command: &str) -> Result<String, String> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IsWindow, SetWindowPos, ShowWindow, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+    };
+
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return Err("The window is closed".to_string());
+    }
+    let title = window_title(hwnd);
+    let name = if title.trim().is_empty() {
+        "the window".to_string()
+    } else {
+        title
+    };
+
+    match command {
+        "minimize" => {
+            let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+            Ok(format!("Minimized {}", name))
+        }
+        "maximize" => {
+            let _ = unsafe { ShowWindow(hwnd, SW_MAXIMIZE) };
+            Ok(format!("Maximized {}", name))
+        }
+        "restore" => {
+            let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
+            Ok(format!("Restored {}", name))
+        }
+        "pin" => {
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                )
+            }
+            .map_err(|error| format!("Could not pin the window: {}", error))?;
+            Ok(format!("Pinned {} on top", name))
+        }
+        "unpin" => {
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    Some(HWND_NOTOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                )
+            }
+            .map_err(|error| format!("Could not unpin the window: {}", error))?;
+            Ok(format!("{} is no longer on top", name))
+        }
+        other => Err(format!("\"{}\" is not a valid window action", other)),
+    }
+}
+
 /// Starts an app for the "Open Application" action and moves it to `monitor` in
 /// a background thread, so pressing the key never waits for a window (moving a
 /// window can take seconds on an app that restores its own bounds).

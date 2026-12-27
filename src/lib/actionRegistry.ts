@@ -203,6 +203,29 @@ export const ACTION_REGISTRY: ActionDefinition[] = [
     },
   },
   {
+    type: "window_control",
+    name: "Window Control",
+    description:
+      "Minimize, maximize, restore or pin a window on top. Leave the app empty to use the app in front",
+    icon: "🪟",
+    paramSchema: [
+      {
+        key: "command",
+        label: "Do",
+        type: "select",
+        options: ["minimize", "maximize", "restore", "pin", "unpin"],
+        defaultValue: "minimize",
+      },
+      {
+        key: "target",
+        label: "App or window title",
+        type: "text",
+        placeholder: "App in front  ·  Discord.exe  ·  a window title",
+        defaultValue: "active",
+      },
+    ],
+  },
+  {
     type: "close_app",
     name: "Close / Kill App",
     description:
@@ -233,10 +256,46 @@ export const ACTION_REGISTRY: ActionDefinition[] = [
   {
     type: "keyboard_shortcut",
     name: "Keyboard Shortcut",
-    description: "Click Record and press a key combination, e.g. Ctrl+A",
+    description:
+      "Click Record and press a key combination, e.g. Ctrl+A. Turn on Repeat while held to send it again and again while the key is down",
     icon: "⌨️",
     paramSchema: [
       { key: "keys", label: "Keys", type: "keycapture", placeholder: "Ctrl+Shift+M" },
+      {
+        key: "repeat",
+        label: "Repeat while held",
+        type: "boolean",
+        defaultValue: false,
+      },
+      {
+        key: "repeatMs",
+        label: "Repeat every (ms)",
+        type: "select",
+        options: ["50", "100", "150", "250"],
+        defaultValue: "100",
+      },
+    ],
+  },
+  {
+    type: "type_text",
+    name: "Type Text / Paste",
+    description:
+      "Type a word or sentence into the app in front, or paste it with Ctrl+V — good for chat commands, codes and messages",
+    icon: "📝",
+    paramSchema: [
+      {
+        key: "text",
+        label: "Text",
+        type: "textarea",
+        placeholder: "Hello! Good game",
+      },
+      {
+        key: "mode",
+        label: "How",
+        type: "select",
+        options: ["type", "paste"],
+        defaultValue: "type",
+      },
     ],
   },
   {

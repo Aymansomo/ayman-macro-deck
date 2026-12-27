@@ -147,6 +147,7 @@ export interface ParamField {
   label: string;
   type:
     | "text"
+    | "textarea"
     | "number"
     | "select"
     | "path"
