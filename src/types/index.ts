@@ -102,6 +102,24 @@ export interface AppSettings {
     stripWidth?: number;
     /** Show a small result card on the monitor for key actions (on by default). */
     actionPopup?: boolean;
+    /** Call Mode: switch to the Call profile when WhatsApp or Discord rings. */
+    callMode?: boolean;
+    /** Profile shown while a call rings or is active. */
+    callProfileId?: string;
+    /** Return to the previous profile when the call ends (on by default). */
+    callGoBack?: boolean;
+    /** "second" (monitor 2 or main), "none", or a monitor device name. */
+    callMonitor?: string;
+    /** React to WhatsApp calls (on by default). */
+    callWhatsapp?: boolean;
+    /** React to Discord calls (on by default). */
+    callDiscord?: boolean;
+    /** Discord keybind sent for Answer in a Discord call. */
+    callDiscordAnswer?: string;
+    /** Discord keybind sent for Decline in a Discord call. */
+    callDiscordDecline?: string;
+    /** Discord keybind sent for Hang up in a Discord call. */
+    callDiscordHangup?: string;
   };
   keyboard: {
     ahkExecutablePath: string;

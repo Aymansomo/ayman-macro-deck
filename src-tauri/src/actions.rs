@@ -61,6 +61,7 @@ pub const ACTION_TYPES: &[&str] = &[
     "mic_mute",
     "move_window",
     "window_control",
+    "call_control",
     "close_app",
     "stop_all_audio",
     "open_page",
@@ -179,6 +180,7 @@ fn required_params(action_type: &str) -> &'static [&'static str] {
         "keyboard_shortcut" => &["keys"],
         "type_text" => &["text"],
         "window_control" => &["command"],
+        "call_control" => &["command"],
         "discord_hotkey" => &["keys"],
         "play_sound" => &["path"],
         _ => &[],
@@ -214,6 +216,21 @@ pub fn validate(action_type: &str, params: &Value) -> Result<(), String> {
             if parse_shortcut_keys(keys).is_none() {
                 return Err(format!("\"{}\" is not a valid key combination", keys));
             }
+        }
+    }
+
+    if action_type == "call_control" {
+        let command = params
+            .get("command")
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !matches!(command.as_str(), "answer" | "decline" | "hangup") {
+            return Err(format!(
+                "Call Control: \"{}\" is not a call command (use answer, decline or hangup)",
+                command
+            ));
         }
     }
 
@@ -585,6 +602,18 @@ pub fn execute(action_type: &str, params: &Value) -> Result<Outcome, String> {
                 return Err("No app is in front".to_string());
             }
             let line = crate::apps::control_window(hwnd, &command)?;
+            Ok(Outcome::Done(line))
+        }
+
+        // Answer, decline or hang up the call the Call Mode watcher sees.
+        "call_control" => {
+            let command = params
+                .get("command")
+                .and_then(|value| value.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let line = crate::calls::control(&command)?;
             Ok(Outcome::Done(line))
         }
 
@@ -1574,6 +1603,7 @@ fn action_popup(
         "move_window" | "window_control" | "close_app" => {
             Some(crate::popup::action("🪟", "WINDOW", message, ""))
         }
+        "call_control" => Some(crate::popup::action("📞", "CALL", message, "")),
         "run_command" | "run_ahk_script" | "task_manager" => {
             Some(crate::popup::action("💻", "RUN", message, ""))
         }
@@ -2123,6 +2153,29 @@ impl ActivatedDiscord {
 
 /// Sends the keybind Discord listens for. An empty `keys` falls back to the
 /// action's own default combination; `discord_hotkey` has none and must be set.
+/// Sends one Discord keybind for a call button (Answer, Decline or Hang up),
+/// bringing Discord to the front first and returning focus afterwards.
+/// Called by `calls::control` when the call is on Discord.
+pub(crate) fn press_discord_call_keys(keys: &str, label: &str) -> Result<String, String> {
+    let virtual_keys = parse_shortcut_keys(keys)
+        .ok_or_else(|| format!("\"{}\" is not a valid key combination", keys))?;
+    let activated = ActivatedDiscord::activate();
+    let result = press_keys(&virtual_keys);
+    let brought_front = activated.active();
+    activated.release();
+    result.map_err(|error| format!("{}: {}", label, error))?;
+    Ok(format!(
+        "{} (sent {}{})",
+        label,
+        keys,
+        if brought_front {
+            ", Discord brought to front"
+        } else {
+            ""
+        }
+    ))
+}
+
 fn send_discord_keys(params: &Value, default: &str, label: &str) -> Result<Outcome, String> {
     let activated = ActivatedDiscord::activate();
     let result = press_discord_keys(params, default, label);
@@ -2352,6 +2405,15 @@ mod tests {
         assert!(validate("type_text", &json!({})).is_err());
         assert!(validate("window_control", &json!({"command": "minimize"})).is_ok());
         assert!(validate("window_control", &json!({})).is_err());
+    }
+
+    #[test]
+    fn call_control_accepts_only_answer_decline_hangup() {
+        for command in ["answer", "decline", "hangup"] {
+            assert!(validate("call_control", &json!({ "command": command })).is_ok());
+        }
+        assert!(validate("call_control", &json!({ "command": "dance" })).is_err());
+        assert!(validate("call_control", &json!({})).is_err());
     }
 
     #[test]

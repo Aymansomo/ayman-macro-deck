@@ -148,6 +148,14 @@ function createDefaultConfig(): AppConfig {
         stripMonitor: 0,
         stripWidth: 352,
         actionPopup: true,
+        callMode: true,
+        callGoBack: true,
+        callMonitor: "second",
+        callWhatsapp: true,
+      callDiscord: true,
+        callDiscordAnswer: "",
+        callDiscordDecline: "",
+        callDiscordHangup: "",
       },
       keyboard: {
         ahkExecutablePath: "",
@@ -233,6 +241,19 @@ interface AppStore {
   setStripMonitor: (monitor: number) => void;
   setStripWidth: (width: number) => void;
   setActionPopup: (enabled: boolean) => void;
+  setCallSettings: (
+    patch: Partial<{
+      callMode: boolean;
+      callProfileId: string;
+      callGoBack: boolean;
+      callMonitor: string;
+      callWhatsapp: boolean;
+      callDiscord: boolean;
+      callDiscordAnswer: string;
+      callDiscordDecline: string;
+      callDiscordHangup: string;
+    }>,
+  ) => void;
   setKeyboardConnected: (connected: boolean) => void;
   loadConfig: (config: AppConfig) => void;
   saveConfig: () => Promise<void>;
@@ -843,6 +864,19 @@ export const useAppStore = create<AppStore>((set, get) => ({
           general: {
             ...state.config.settings.general,
             actionPopup: enabled,
+          },
+        },
+      },
+    })),
+  setCallSettings: (patch) =>
+    set((state) => ({
+      config: {
+        ...state.config,
+        settings: {
+          ...state.config.settings,
+          general: {
+            ...state.config.settings.general,
+            ...patch,
           },
         },
       },

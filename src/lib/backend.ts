@@ -190,6 +190,37 @@ export function openLogsFolder() {
   return invoke<void>("open_logs_folder");
 }
 
+export interface CallProbeStatus {
+  running: boolean;
+  logPath: string;
+}
+
+/** Starts the call probe; it writes logs/call-probe.log and stops by itself. */
+export function startCallProbe() {
+  return invoke<CallProbeStatus>("call_probe_start");
+}
+
+export function stopCallProbe() {
+  return invoke<CallProbeStatus>("call_probe_stop");
+}
+
+export function getCallProbeStatus() {
+  return invoke<CallProbeStatus>("call_probe_status");
+}
+
+export interface CallStatus {
+  /** "idle", "ringing" or "in_call". */
+  phase: string;
+  /** "WhatsApp" or "Discord" while a call is seen. */
+  app: string | null;
+  caller: string | null;
+}
+
+/** Call Mode: the call the deck sees right now. */
+export function getCallStatus() {
+  return invoke<CallStatus>("call_status");
+}
+
 export interface BackupSummary {
   path: string;
   profiles: number;

@@ -10,6 +10,7 @@
 
 mod actions;
 mod apps;
+mod calls;
 mod hotkeys;
 mod autostart;
 mod device;
@@ -428,6 +429,38 @@ fn open_logs_folder(app: tauri::AppHandle) -> Result<(), String> {
         .join("logs");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     open::that(dir).map_err(|e| e.to_string())
+}
+
+// --------------------------------------------------------------------------
+// call probe (diagnostics)
+// --------------------------------------------------------------------------
+
+#[tauri::command]
+fn call_probe_start(
+    app: tauri::AppHandle,
+    probe: tauri::State<'_, calls::CallProbe>,
+) -> Result<calls::CallProbeStatus, String> {
+    let dir = app
+        .path()
+        .app_config_dir()
+        .map_err(|e| e.to_string())?
+        .join("logs");
+    probe.start(dir)
+}
+
+#[tauri::command]
+fn call_probe_stop(probe: tauri::State<'_, calls::CallProbe>) -> calls::CallProbeStatus {
+    probe.stop()
+}
+
+#[tauri::command]
+fn call_probe_status(probe: tauri::State<'_, calls::CallProbe>) -> calls::CallProbeStatus {
+    probe.status()
+}
+
+#[tauri::command]
+fn call_status() -> calls::CallStatus {
+    calls::status()
 }
 
 #[tauri::command]
@@ -1528,8 +1561,14 @@ pub fn run() {
             // Auto profile per app: watch the foreground window.
             focus::start(core.clone(), keyboard.clone());
 
+            // Call Mode: switch to the Call profile when WhatsApp or Discord rings.
+            calls::start_watcher(core.clone(), keyboard.clone());
+
             // Microphone in-use / muted, for the header chip.
             app.manage(mic::MicMonitor::start(app.handle().clone()));
+
+            // Call probe (diagnostics for the planned Call Mode).
+            app.manage(calls::CallProbe::new());
 
             // PC stats for the Stats view, and the opt-in notification list.
             app.manage(stats::StatsMonitor::start(app.handle().clone()));
@@ -1586,6 +1625,9 @@ pub fn run() {
                     .try_state::<Arc<downloads::DownloadsMonitor>>()
                 {
                     monitor.stop();
+                }
+                if let Some(probe) = window.app_handle().try_state::<calls::CallProbe>() {
+                    probe.stop();
                 }
                 return;
             }
@@ -1672,7 +1714,11 @@ pub fn run() {
             quit_app,
             get_remote_info,
             set_remote_enabled,
-            regenerate_pairing
+            regenerate_pairing,
+            call_probe_start,
+            call_probe_stop,
+            call_probe_status,
+            call_status
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

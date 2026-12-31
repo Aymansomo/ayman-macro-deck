@@ -2,12 +2,18 @@ import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
 import {
+  getCallProbeStatus,
+  getCallStatus,
   getStartWithWindows,
   hideStatsStrip,
   listMonitors,
   openLogsFolder,
   setStartWithWindows,
   showStatsStrip,
+  startCallProbe,
+  stopCallProbe,
+  type CallProbeStatus,
+  type CallStatus,
   type MonitorInfo,
 } from "../lib/backend";
 import { useAppStore } from "../store";
@@ -22,6 +28,7 @@ export type SettingsTab =
   | "engine"
   | "keypad"
   | "phone"
+  | "calls"
   | "steam"
   | "profiles"
   | "backup"
@@ -66,6 +73,14 @@ const TABS: TabMeta[] = [
     icon: "phone",
     title: "Phone remote",
     description: "Press any deck key from your phone over the local network.",
+  },
+  {
+    id: "calls",
+    label: "Calls",
+    icon: "phone",
+    title: "Calls",
+    description:
+      "Switch to a Call profile when WhatsApp or Discord rings, and press Answer, Decline or Hang up from the keypad.",
   },
   {
     id: "steam",
@@ -192,6 +207,7 @@ export function SettingsDialog({
               />
             )}
             {active.id === "phone" && <PhoneSection />}
+            {active.id === "calls" && <CallsSection />}
             {active.id === "steam" && <SteamAccountsContent />}
             {active.id === "profiles" && <ProfilesContent />}
             {active.id === "backup" && <BackupContent />}
@@ -560,6 +576,276 @@ function PhoneSection() {
   );
 }
 
+/* ------------------------------------------------------------------ calls */
+
+function CallsSection() {
+  const profiles = useAppStore((s) => s.config.profiles);
+  const callMode = useAppStore((s) => s.config.settings.general.callMode !== false);
+  const callProfileId = useAppStore(
+    (s) => s.config.settings.general.callProfileId ?? "",
+  );
+  const callGoBack = useAppStore(
+    (s) => s.config.settings.general.callGoBack !== false,
+  );
+  const callMonitor = useAppStore(
+    (s) => s.config.settings.general.callMonitor ?? "second",
+  );
+  const callWhatsapp = useAppStore(
+    (s) => s.config.settings.general.callWhatsapp !== false,
+  );
+  const callDiscord = useAppStore(
+    (s) => s.config.settings.general.callDiscord !== false,
+  );
+  const callDiscordAnswer = useAppStore(
+    (s) => s.config.settings.general.callDiscordAnswer ?? "",
+  );
+  const callDiscordDecline = useAppStore(
+    (s) => s.config.settings.general.callDiscordDecline ?? "",
+  );
+  const callDiscordHangup = useAppStore(
+    (s) => s.config.settings.general.callDiscordHangup ?? "",
+  );
+  const setCallSettings = useAppStore((s) => s.setCallSettings);
+  const [status, setStatus] = useState<CallStatus | null>(null);
+  const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
+
+  useEffect(() => {
+    let alive = true;
+    const load = () => {
+      getCallStatus()
+        .then((next) => {
+          if (alive) setStatus(next);
+        })
+        .catch(() => {});
+    };
+    void load();
+    const timer = setInterval(load, 1000);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, []);
+
+  useEffect(() => {
+    listMonitors()
+      .then(setMonitors)
+      .catch(() => {});
+  }, []);
+
+  const statusText = !status
+    ? "Reading…"
+    : status.phase === "idle"
+      ? "No call right now"
+      : `${status.app ?? "Call"} is ${status.phase === "ringing" ? "ringing" : "in a call"}${status.caller ? ` — ${status.caller}` : ""}`;
+  const selectClass =
+    "px-2 py-1.5 rounded-md bg-[var(--color-bg-primary)] border border-[var(--color-border)] text-[11px] text-[var(--color-text-primary)] outline-none focus:border-[var(--color-accent)] transition-colors cursor-pointer";
+
+  return (
+    <div className="space-y-4">
+      <SectionCard title="Call Mode">
+        <div className="settings-row">
+          <div>
+            <div className="settings-row-title">Switch profile when a call comes</div>
+            <div className="settings-hint">
+              When WhatsApp or Discord rings, the deck moves to the Call profile
+              below. When the call is answered, the deck keys of that profile work:
+              put <b>Call Control</b> actions (Answer, Decline, Hang up) on the
+              keys you want. You can also press a manual Switch Profile key to
+              the Call profile at any time.
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setCallSettings({ callMode: !callMode })}
+            className={`ui-btn ${callMode ? "ui-btn-ghost" : "ui-btn-primary"}`}
+            title={
+              callMode ? "Stop switching profile for calls" : "Switch profile for calls"
+            }
+          >
+            <Icon name="power" size={14} />
+            {callMode ? "Turn off" : "Turn on"}
+          </button>
+        </div>
+        <div className="settings-row">
+          <div>
+            <div className="settings-row-title">Call profile</div>
+            <div className="settings-hint">
+              The profile shown while a call rings or is active.
+            </div>
+          </div>
+          <select
+            value={callProfileId}
+            onChange={(event) =>
+              setCallSettings({ callProfileId: event.target.value })
+            }
+            className={selectClass}
+          >
+            <option value="">None</option>
+            {profiles.map((profile) => (
+              <option key={profile.id} value={profile.id}>
+                {profile.name}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="settings-row">
+          <span>Status</span>
+          <span className="flex items-center gap-2">
+            <span
+              className="status-dot"
+              style={{
+                background:
+                  status && status.phase !== "idle"
+                    ? "var(--color-success)"
+                    : "var(--color-text-muted)",
+              }}
+            />
+            {statusText}
+          </span>
+        </div>
+        {callMode && !callProfileId && (
+          <p className="settings-hint">
+            Choose a Call profile above to turn the switch on.
+          </p>
+        )}
+      </SectionCard>
+
+      <SectionCard title="Apps">
+        <div className="settings-row">
+          <div>
+            <div className="settings-row-title">WhatsApp</div>
+            <div className="settings-hint">
+              React to WhatsApp calls. The ring window has Accept call and
+              Decline call buttons, so the deck can press them.
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setCallSettings({ callWhatsapp: !callWhatsapp })}
+            className={`ui-btn ${callWhatsapp ? "ui-btn-ghost" : "ui-btn-primary"}`}
+          >
+            <Icon name="power" size={14} />
+            {callWhatsapp ? "Turn off" : "Turn on"}
+          </button>
+        </div>
+        <div className="settings-row">
+          <div>
+            <div className="settings-row-title">Discord</div>
+            <div className="settings-hint">
+              React to Discord calls. Discord hides its buttons, so the deck
+              reads the microphone (in call) and the ringtone (ringing), and
+              presses your Discord call keybinds below. A sound playing in
+              Discord can look like a ring — turn this off if that happens.
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setCallSettings({ callDiscord: !callDiscord })}
+            className={`ui-btn ${callDiscord ? "ui-btn-ghost" : "ui-btn-primary"}`}
+          >
+            <Icon name="power" size={14} />
+            {callDiscord ? "Turn off" : "Turn on"}
+          </button>
+        </div>
+      </SectionCard>
+
+      <SectionCard title="Discord keybinds">
+        <p className="settings-hint">
+          Discord does not let the deck press its call buttons. Set three keys
+          in Discord → Settings → Keybinds for answering, declining and hanging
+          up a call, then type the same keys here (for example Ctrl+Shift+A).
+          The deck sends the key for Answer, Decline or Hang up during a
+          Discord call.
+        </p>
+        {(
+          [
+            {
+              label: "Answer call key",
+              value: callDiscordAnswer,
+              key: "callDiscordAnswer" as const,
+              placeholder: "Ctrl+Shift+A",
+            },
+            {
+              label: "Decline call key",
+              value: callDiscordDecline,
+              key: "callDiscordDecline" as const,
+              placeholder: "Ctrl+Shift+D",
+            },
+            {
+              label: "Hang up key",
+              value: callDiscordHangup,
+              key: "callDiscordHangup" as const,
+              placeholder: "Ctrl+Shift+H",
+            },
+          ]
+        ).map((field) => (
+          <div key={field.key}>
+            <div className="settings-row-title">{field.label}</div>
+            <input
+              type="text"
+              value={field.value}
+              onChange={(event) =>
+                setCallSettings({
+                  [field.key]: event.target.value,
+                })
+              }
+              placeholder={field.placeholder}
+              className="settings-input mt-1"
+            />
+          </div>
+        ))}
+      </SectionCard>
+
+      <SectionCard title="During and after the call">
+        <div className="settings-row">
+          <div>
+            <div className="settings-row-title">Move the call window to</div>
+            <div className="settings-hint">
+              After you answer, the call window goes to this screen, full
+              screen. \"Second monitor\" uses monitor 2 when one is connected,
+              otherwise the main monitor.
+            </div>
+          </div>
+          <select
+            value={callMonitor}
+            onChange={(event) =>
+              setCallSettings({ callMonitor: event.target.value })
+            }
+            className={selectClass}
+          >
+            <option value="second">Second monitor (or main)</option>
+            <option value="none">Don't move</option>
+            {monitors
+              .filter((monitor) => monitor.name)
+              .map((monitor) => (
+                <option key={monitor.name} value={monitor.name}>
+                  {monitor.name} (Monitor {monitor.index + 1})
+                </option>
+              ))}
+          </select>
+        </div>
+        <div className="settings-row">
+          <div>
+            <div className="settings-row-title">Go back after the call</div>
+            <div className="settings-hint">
+              When the call ends, return to the profile you had before the call.
+              Turn this off to stay on the Call profile.
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setCallSettings({ callGoBack: !callGoBack })}
+            className={`ui-btn ${callGoBack ? "ui-btn-ghost" : "ui-btn-primary"}`}
+          >
+            <Icon name="power" size={14} />
+            {callGoBack ? "Turn off" : "Turn on"}
+          </button>
+        </div>
+      </SectionCard>
+    </div>
+  );
+}
+
 /* -------------------------------------------------------------------- app */
 
 function AppSection({ version }: { version: string }) {
@@ -622,6 +908,28 @@ function AppSection({ version }: { version: string }) {
   const [startsWithWindows, setStartsWithWindows] = useState<boolean | null>(null);
   const [startupBusy, setStartupBusy] = useState(false);
   const [startupMessage, setStartupMessage] = useState("");
+  const [probe, setProbe] = useState<CallProbeStatus | null>(null);
+  const [probeBusy, setProbeBusy] = useState(false);
+  const [probeError, setProbeError] = useState("");
+
+  useEffect(() => {
+    if (!open) return;
+    getCallProbeStatus()
+      .then(setProbe)
+      .catch(() => {});
+  }, [open]);
+
+  const toggleProbe = async () => {
+    setProbeBusy(true);
+    setProbeError("");
+    try {
+      setProbe(probe?.running ? await stopCallProbe() : await startCallProbe());
+    } catch (error) {
+      setProbeError(String(error));
+    } finally {
+      setProbeBusy(false);
+    }
+  };
 
   useEffect(() => {
     getStartWithWindows()
@@ -933,6 +1241,62 @@ function AppSection({ version }: { version: string }) {
               : "Off — profile stays as chosen"}
           </span>
         </div>
+      </SectionCard>
+
+      <SectionCard title="Call probe">
+        <div className="settings-row">
+          <div>
+            <div className="settings-row-title">Call probe (test tool)</div>
+            <div className="settings-hint">
+              Starts a 15 minute test. Make a test call in WhatsApp or Discord
+              (let it ring, answer, hang up). The probe writes window titles,
+              screen text and buttons, and speaker/microphone use to
+              logs\call-probe.log. It changes nothing in your macros.
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => void toggleProbe()}
+            disabled={probeBusy}
+            className={`ui-btn ${probe?.running ? "ui-btn-ghost" : "ui-btn-primary"}`}
+            title={
+              probe?.running ? "Stop the call probe" : "Start the call probe"
+            }
+          >
+            <Icon name="power" size={14} />
+            {probeBusy ? "Working…" : probe?.running ? "Stop" : "Start"}
+          </button>
+        </div>
+        <div className="settings-row">
+          <span>Status</span>
+          <span className="flex items-center gap-2">
+            <span
+              className="status-dot"
+              style={{
+                background: probe?.running
+                  ? "var(--color-success)"
+                  : "var(--color-text-muted)",
+              }}
+            />
+            {probe?.running ? "Recording call signals" : "Not running"}
+          </span>
+        </div>
+        {probe?.logPath && (
+          <div className="settings-row">
+            <div className="settings-hint font-mono break-all">
+              {probe.logPath}
+            </div>
+            <button
+              type="button"
+              onClick={() => void openLogsFolder().catch(() => {})}
+              className="ui-btn ui-btn-ghost"
+            >
+              <Icon name="folder" size={14} />
+              Open folder
+            </button>
+          </div>
+        )}
+        {probeError && <p className="settings-error text-[10px]">{probeError}</p>}
       </SectionCard>
 
       <SectionCard title="Diagnostics">

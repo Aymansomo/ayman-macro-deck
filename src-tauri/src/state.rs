@@ -421,6 +421,12 @@ impl AppCore {
             .unwrap_or(true)
     }
 
+    /// Call Mode settings, read from `settings.general` (missing = defaults).
+    pub fn call_settings(&self) -> crate::calls::CallSettings {
+        let config = self.config.read().expect("config lock poisoned");
+        crate::calls::CallSettings::from_general(config.settings.extra.get("general"))
+    }
+
     /// Profile the deck returns to when a linked app closes, chosen in Settings.
     /// `None` keeps the default: the profile that was active before the switch.
     pub fn auto_switch_back_profile(&self) -> Option<String> {

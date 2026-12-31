@@ -226,6 +226,22 @@ export const ACTION_REGISTRY: ActionDefinition[] = [
     ],
   },
   {
+    type: "call_control",
+    name: "Call Control",
+    description:
+      "Answer, decline or hang up the call that is ringing or active in WhatsApp or Discord. Put these keys in your Call profile",
+    icon: "📞",
+    paramSchema: [
+      {
+        key: "command",
+        label: "Do",
+        type: "select",
+        options: ["answer", "decline", "hangup"],
+        defaultValue: "answer",
+      },
+    ],
+  },
+  {
     type: "close_app",
     name: "Close / Kill App",
     description:
